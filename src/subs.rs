@@ -56,6 +56,15 @@ pub fn parse(text: &str) -> Vec<Cue> {
     cues
 }
 
+/// Réplique d'une piste intégrée : texte SRT tel quel, ou ligne ASS de Matroska
+/// (« 12,0,Style,Nom,0,0,0,,Le texte\Nsuite »), dont seul le texte est gardé.
+pub fn replique(brut: &str, ass: bool, start: f64, end: f64) -> Option<Cue> {
+    let brut = brut.trim_matches(|c: char| c == '\0' || c.is_whitespace());
+    let t = if ass { brut.splitn(9, ',').last()?.replace("\\N", "\n").replace("\\n", "\n").replace("\\h", " ") } else { brut.to_string() };
+    let text = clean(&t);
+    (!text.is_empty() && end > start).then_some(Cue { start, end, text })
+}
+
 pub fn load(path: &Path) -> Option<Vec<Cue>> {
     if std::fs::metadata(path).ok()?.len() > 20 << 20 {
         return None; // un fichier de sous-titres de plus de 20 Mo n'en est pas un
@@ -112,4 +121,19 @@ pub fn all_text(cues: &[Cue]) -> String {
 pub fn at(cues: &[Cue], t: f64) -> Option<&str> {
     let i = cues.partition_point(|c| c.start <= t);
     cues[..i].iter().rev().take(4).find(|c| t < c.end).map(|c| c.text.as_str())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn repliques_integrees() {
+        let t = |s: &str, ass: bool| replique(s, ass, 1.0, 2.0).map(|c| c.text);
+        assert_eq!(t("<i>Bonjour</i>, ça va ?\n", false).as_deref(), Some("Bonjour, ça va ?"));
+        assert_eq!(t("12,0,Default,,0,0,0,,{\\an8}Oui,\\Nenfin, presque", true).as_deref(), Some("Oui,\nenfin, presque"));
+        assert_eq!(t("1, 2, 3, 4, 5, 6, 7, 8, partez !", false).as_deref(), Some("1, 2, 3, 4, 5, 6, 7, 8, partez !"));
+        assert_eq!(t("  \0", false), None);
+        assert!(replique("x", false, 2.0, 2.0).is_none());
+    }
 }

@@ -1,6 +1,8 @@
 //! PDF via Windows.Data.Pdf (WinRT, intégré à Windows : 0 Mo embarqué).
 //! Un thread dédié garde le document ouvert et rend les pages à la demande.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use windows::Data::Pdf::{PdfDocument, PdfPageRenderOptions};
 use windows::Storage::StorageFile;
@@ -9,7 +11,8 @@ use windows::core::{HSTRING, Interface};
 
 pub enum Msg {
     Opened { pages: u32, sizes: Vec<(f32, f32)> },
-    Page { index: u32, width: u32, img: image::RgbaImage },
+    /// `teinte` : celle appliquée à l'image (une page rendue avant un changement est jetée)
+    Page { index: u32, width: u32, img: image::RgbaImage, teinte: u8 },
     Error(String),
     /// Demande abandonnée (trop ancienne) : l'app pourra la refaire
     Dropped { index: u32, width: u32 },
@@ -18,9 +21,38 @@ pub enum Msg {
 pub struct PdfWorker {
     pub req: Sender<(u32, u32)>,
     pub rx: Receiver<Msg>,
+    /// Teinte de lecture des prochaines pages (`TEINTES`)
+    pub teinte: Arc<AtomicU8>,
 }
 
-pub fn open(path: &str, wake: std::sync::Arc<dyn Fn() + Send + Sync>) -> PdfWorker {
+/// Teintes de lecture : couleur de l'encre noire et du papier blanc. 0 = telle quelle.
+pub const TEINTES: [([u8; 3], [u8; 3]); 3] = [([0, 0, 0], [255, 255, 255]), ([62, 46, 32], [245, 235, 214]), ([226, 226, 222], [27, 29, 33])];
+
+/// Applique une teinte. En sombre, la clarté est inversée mais les couleurs restent : un titre
+/// bleu foncé devient bleu clair, pas orange.
+pub fn teinter(img: &mut image::RgbaImage, teinte: u8) {
+    let Some((encre, papier)) = TEINTES.get(teinte as usize).filter(|_| teinte > 0) else { return };
+    let sombre = encre[0] > papier[0];
+    // en sombre, la valeur est déjà inversée : 0 = papier
+    let (bas, haut) = if sombre { (papier, encre) } else { (encre, papier) };
+    let lut: [[u8; 256]; 3] = std::array::from_fn(|c| std::array::from_fn(|v| (bas[c] as f32 + v as f32 * (haut[c] as f32 - bas[c] as f32) / 255.0).round() as u8));
+    for p in img.pixels_mut() {
+        let d = if sombre { 255 - p[0].max(p[1]).max(p[2]) as i32 - p[0].min(p[1]).min(p[2]) as i32 } else { 0 };
+        for c in 0..3 {
+            p[c] = lut[c][(p[c] as i32 + d) as usize];
+        }
+    }
+}
+
+/// Sommaire du document : (niveau à partir de 0, titre, page à partir de 0). Vide s'il n'en a pas.
+pub fn sommaire(path: &str) -> Vec<(usize, String, u32)> {
+    let Ok(t) = lopdf::Document::load(path).and_then(|d| d.get_toc()) else { return Vec::new() };
+    t.toc.into_iter().map(|e| (e.level.saturating_sub(1), e.title.trim().to_string(), (e.page as u32).saturating_sub(1))).filter(|e| !e.1.is_empty()).collect()
+}
+
+pub fn open(path: &str, wake: Arc<dyn Fn() + Send + Sync>, teinte: u8) -> PdfWorker {
+    let teinte = Arc::new(AtomicU8::new(teinte));
+    let t2 = teinte.clone();
     let (req_tx, req_rx) = channel::<(u32, u32)>();
     let (tx, rx) = channel();
     let path = path.to_string();
@@ -60,8 +92,10 @@ pub fn open(path: &str, wake: std::sync::Arc<dyn Fn() + Send + Sync>) -> PdfWork
             }
             let Some((index, width)) = queue.pop() else { continue };
             match render(&doc, index, width) {
-                Ok(img) => {
-                    let _ = tx.send(Msg::Page { index, width, img });
+                Ok(mut img) => {
+                    let teinte = t2.load(Ordering::Relaxed);
+                    teinter(&mut img, teinte);
+                    let _ = tx.send(Msg::Page { index, width, img, teinte });
                 }
                 Err(e) => {
                     let _ = tx.send(Msg::Error(socle::tr!("page {p} : {e}", p = index + 1, e = e)));
@@ -70,7 +104,7 @@ pub fn open(path: &str, wake: std::sync::Arc<dyn Fn() + Send + Sync>) -> PdfWork
             wake();
         }
     });
-    PdfWorker { req: req_tx, rx }
+    PdfWorker { req: req_tx, rx, teinte }
 }
 
 fn load(path: &str) -> windows::core::Result<PdfDocument> {
@@ -126,4 +160,25 @@ pub fn export_pngs(path: &str, out_dir: &std::path::Path, width: u32, progress: 
         progress((i + 1) as f32 / n as f32);
     }
     Ok(n as usize)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn teintes() {
+        let px = |c: [u8; 3], t: u8| {
+            let mut i = image::RgbaImage::from_pixel(1, 1, image::Rgba([c[0], c[1], c[2], 255]));
+            teinter(&mut i, t);
+            [i[(0, 0)][0], i[(0, 0)][1], i[(0, 0)][2]]
+        };
+        for t in 1..3u8 {
+            assert_eq!(px([0, 0, 0], t), TEINTES[t as usize].0, "encre");
+            assert_eq!(px([255, 255, 255], t), TEINTES[t as usize].1, "papier");
+        }
+        let bleu = px([20, 40, 140], 2);
+        assert!(bleu[2] > bleu[0] && bleu[2] > 150, "un bleu foncé devient un bleu clair : {bleu:?}");
+        assert_eq!(px([9, 8, 7], 0), [9, 8, 7]);
+    }
 }

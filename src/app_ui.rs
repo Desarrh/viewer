@@ -84,7 +84,9 @@ fn peindre(ui: &Ui, r: Rect, g: Genre, survol: bool, actif: bool, inv: bool, t: 
     } else {
         pt.rect(r, rayon, v.weak_bg_fill, v.bg_stroke, egui::StrokeKind::Inside);
         if actif && g == Genre::Icone {
-            fg = p.accent;
+            // accent tiré d'une image, trop pâle en thème clair : assombri
+            let pale = !p.dark && socle::theme::couleur::contraste(p.accent, p.popup) < 3.0;
+            fg = if pale { crate::editor::assombrir(p.accent, p.popup) } else { p.accent };
         }
     }
     let font = f(14.0);
@@ -218,6 +220,14 @@ pub(super) enum Act {
     Crop,
     LoadSubs,
     CopyPath,
+    Piste(usize),
+    BasculerSubs,
+    SousTitres(u64),
+    Comparer,
+    ComparerZoom(Option<f32>),
+    ComparerVoisine(i32),
+    /// CBZ : avancer ou reculer de n pages
+    PageCbz(isize),
     Explorer(PathBuf),
     Target(Target),
     Extrait(Extrait),
@@ -303,6 +313,7 @@ impl App {
         self.draw_reglages(&ctx);
         self.draw_palette(&ctx);
         self.draw_dialogues(&ctx);
+        self.draw_renommer(&ctx);
         self.run_acts(&ctx, acts);
         if self.dessins == 0 {
             // liste du dossier et police d'affiche à l'image suivante
@@ -427,14 +438,19 @@ impl App {
                             self.say(tr!("Ouvrez d'abord une vidéo"), true);
                         }
                 }
-                Act::CopyPath => {
-                    if let Some(t) = self.tabs.get(self.active) {
-                        ctx.copy_text(t.path.to_string_lossy().into_owned());
-                        self.say(tr!("Chemin copié"), false);
-                    }
-                }
-                Act::Explorer(p) => {
-                    let _ = std::process::Command::new("explorer").arg(format!("/select,{}", p.display())).spawn();
+                Act::CopyPath => self.copier_chemin(ctx),
+                Act::Explorer(p) => crate::fichier::montrer(&p),
+                Act::BasculerSubs => self.basculer_sous_titres(),
+                Act::SousTitres(f) => self.choisir_sous_titres(Some(f)),
+                Act::Piste(i) => self.choisir_piste(i),
+                Act::Comparer => self.comparer(),
+                Act::ComparerZoom(k) => self.comparer_zoom(k),
+                Act::ComparerVoisine(d) => self.comparer_voisine(d),
+                Act::PageCbz(d) => {
+                    if let Some(t) = self.tabs.get_mut(self.active)
+                        && let View::Cbz(v) = &mut t.view {
+                            v.aller(&t.path, v.page.saturating_add_signed(d), &self.wake);
+                        }
                 }
                 Act::Target(t) => self.target = Some(t),
                 Act::Extrait(e) => self.extrait = e,
@@ -877,6 +893,10 @@ impl App {
         let ec = ui.max_rect();
         let la = La::new(ec);
         let kind = self.tabs[self.active].kind;
+        if self.comparaison() {
+            self.draw_comparer(ui, &la, acts);
+            return;
+        }
         let depuis = self.last_move.elapsed().as_secs_f32();
         let moved = depuis < 2.5;
         let media_playing = self.tabs[self.active].player().map(|p| p.playing()).unwrap_or(false);
@@ -901,7 +921,8 @@ impl App {
             Kind::Audio => self.a_son(ui, &la, chrome, &nb, pos, acts),
             Kind::Video => self.a_video(ui, &la, chrome, &nb, pos, acts),
             Kind::Image => self.a_image(ui, &la, chrome, &nb, pos, acts),
-            Kind::Pdf | Kind::Docx => self.a_document(ui, &la, chrome, &nb, pos, acts),
+            Kind::Zip => self.a_zip(ui, &la, chrome, acts),
+            Kind::Pdf | Kind::Docx | Kind::Cbz => self.a_document(ui, &la, chrome, &nb, pos, acts),
             Kind::Text | Kind::Unknown => self.a_texte(ui, &la, chrome, acts),
         }
     }
@@ -1195,8 +1216,33 @@ impl App {
         x = transport_base(ui, x, ym, pl, inv, &p, acts);
         x += 22.0;
         let has_subs = m.subs.is_some();
-        let tip = if has_subs { tr!("Sous-titres (V)") } else { tr!("Charger des sous-titres…") };
-        if btn(ui, "st", Rect::from_min_size(pos2(x, ym - 18.0), vec2(36.0, 36.0)), Genre::Icone, has_subs && m.subs_on, inv, "", Some(Icon::Subs), tip, &p).clicked() {
+        let tip = if has_subs || !m.st_pistes.is_empty() { tr!("Sous-titres (V)") } else { tr!("Charger des sous-titres…") };
+        let rst = btn(ui, "st", Rect::from_min_size(pos2(x, ym - 18.0), vec2(36.0, 36.0)), Genre::Icone, has_subs && m.subs_on, inv, "", Some(Icon::Subs), tip, &p);
+        if !m.st_pistes.is_empty() {
+            let menu = Popup::menu(&rst).show(|ui| {
+                ui.set_min_width(200.0);
+                if ui.selectable_label(!has_subs || !m.subs_on, tr!("Sans sous-titres")).clicked() {
+                    m.subs_on = false;
+                }
+                for (f, n) in &m.st_pistes {
+                    if ui.selectable_label(m.subs_on && m.st_choix == Some(*f), n).clicked() {
+                        acts.push(Act::SousTitres(*f));
+                    }
+                }
+                let fichier = if m.st_choix.is_none() { m.subs.as_ref() } else { m.st_fichier.as_ref() }.map(|s| s.0.clone());
+                if let Some(n) = fichier
+                    && ui.selectable_label(m.subs_on && m.st_choix.is_none(), n).clicked() {
+                        m.subs_on = true;
+                        if m.st_choix.take().is_some() {
+                            (m.subs, m.st_lu) = (m.st_fichier.take(), None);
+                        }
+                    }
+                if ui.selectable_label(false, tr!("Charger un fichier…")).clicked() {
+                    acts.push(Act::LoadSubs);
+                }
+            });
+            cuts.extend(menu.map(|r| r.response.rect));
+        } else if rst.clicked() {
             if has_subs {
                 m.subs_on = !m.subs_on;
             } else {
@@ -1204,6 +1250,19 @@ impl App {
             }
         }
         x += 42.0;
+        if !m.pistes.is_empty() {
+            let r = btn(ui, "pistes", Rect::from_min_size(pos2(x, ym - 18.0), vec2(36.0, 36.0)), Genre::Icone, false, inv, "", Some(Icon::Audio), tr!("Piste audio"), &p);
+            x += 42.0;
+            let menu = Popup::menu(&r).show(|ui| {
+                ui.set_min_width(200.0);
+                for (i, t) in m.pistes.iter().enumerate() {
+                    if ui.selectable_label(t.active, &t.nom).clicked() {
+                        acts.push(Act::Piste(i));
+                    }
+                }
+            });
+            cuts.extend(menu.map(|r| r.response.rect));
+        }
         x = vitesse_volume(ui, x, ym, pl, inv, &p);
         let _ = x;
         let (lab, info) = choix.iter().find(|c| c.0 == extrait).or(choix.first()).map(|c| (c.1.clone(), c.2.clone())).unwrap_or_default();
@@ -1301,6 +1360,9 @@ impl App {
         if ico(ui, &mut x, "mir", Icon::FlipH, tr!("Miroir horizontal")) {
             acts.push(Act::Edit("Miroir horizontal"));
         }
+        if nb.len() > 1 && ico(ui, &mut x, "cmp", Icon::Half, tr!("Comparer à une autre image (M)")) {
+            acts.push(Act::Comparer);
+        }
         if ico(ui, &mut x, "rog", Icon::Crop, tr!("Rogner (T : table)")) {
             acts.push(Act::Crop);
         }
@@ -1351,11 +1413,14 @@ impl App {
         let p = self.pal;
         let inv = self.inv();
         let ec = la.ec;
-        let liste_w = if la.large() { 190.0 } else { 0.0 };
+        // double page : toute la largeur jusqu'au bord (sans la liste du dossier), entre les
+        // icônes du haut et le bouton Convertir
+        let double = matches!(&self.tabs[self.active].view, View::Pdf(v) if v.double);
+        let liste_w = if la.large() && !double { 190.0 } else { 0.0 };
         let gauche = if ec.width() >= 900.0 { la.x0 + 380.0 * la.k.min(1.0) } else { la.x0 };
         // fenêtre étroite : pas de colonne à gauche, la page commence sous le titre
-        let haut = if gauche > la.x0 { ec.top() + 24.0 } else { la.y(230.0) };
-        let col = Rect::from_min_max(pos2(gauche, haut), pos2(la.x1 - liste_w - if liste_w > 0.0 { 40.0 } else { 0.0 }, ec.bottom() - if gauche > la.x0 { 24.0 } else { 90.0 }));
+        let haut = if gauche <= la.x0 { la.y(230.0) } else if double { la.y(40.0) + 48.0 } else { ec.top() + 24.0 };
+        let col = Rect::from_min_max(pos2(gauche, haut), pos2(la.x1 - liste_w - if liste_w > 0.0 { 40.0 } else { 0.0 }, ec.bottom() - if gauche > la.x0 && !double { 24.0 } else { 90.0 }));
         let (dossier, titre, ext, size) = {
             let t = &self.tabs[self.active];
             (Self::dossier_de(&t.path), Self::stem(&t.path), kind::ext(&t.path), t.size)
@@ -1383,6 +1448,14 @@ impl App {
                 View::DocxLoading(_) => {
                     texte(ui, col.center(), Align2::CENTER_CENTER, tr!("Ouverture du document…"), f(15.0), p.muted);
                 }
+                View::Attente(_) => {
+                    texte(ui, col.center(), Align2::CENTER_CENTER, tr!("Ouverture de l'archive…"), f(15.0), p.muted);
+                }
+                View::Cbz(v) => {
+                    image_canvas(ui, col, &mut v.img, &p, None, false);
+                    pages = (v.page as u32, v.pages.len() as u32);
+                    infos.push(tr!("{n} page|{n} pages", n = v.pages.len()));
+                }
                 _ => {}
             }
             let _ = hist;
@@ -1391,7 +1464,8 @@ impl App {
         if !chrome {
             return;
         }
-        let ic = self.icones_haut(ui, la, inv, acts, true);
+        let cbz = matches!(self.tabs[self.active].view, View::Cbz(_));
+        let ic = self.icones_haut(ui, la, inv, acts, !cbz);
         self.onglets(ui, la, (ic.left() - 20.0).min(col.left() - 20.0).max(la.x0 + 200.0), acts);
         let left_w = if gauche > la.x0 { gauche - la.x0 - 30.0 } else { la.x1 - la.x0 - 200.0 };
         self.entete(ui, la, &dossier, &titre, 66.0, left_w, &infos);
@@ -1408,9 +1482,16 @@ impl App {
             let (pw, ph, g) = (40.0, 56.0, 12.0);
             let cols = (((left_w + g) / (pw + g)) as u32).clamp(2, 6);
             let y_grid = ys + 44.0;
-            let y_max = la.y(748.0) - 120.0 * la.k - 70.0;
+            // au-dessus des deux rangées de boutons et du numéro de page
+            let y_fin = la.y(748.0) - 160.0 * la.k - 132.0;
+            let y_max = y_fin + 26.0;
+            if v.som_open && y_fin > y_grid + 50.0 {
+                let r = Rect::from_min_max(pos2(la.x0, y_grid), pos2(la.x0 + left_w, y_fin));
+                self.hab.marquer(ui.ctx(), r.expand(10.0), 10.0);
+                sommaire(ui, r, v, &p);
+            }
             let rows = (((y_max - y_grid) / (ph + 26.0)).floor() as u32).clamp(0, 4);
-            let n = (cols * rows).min(v.pages);
+            let n = if v.som_open { 0 } else { (cols * rows).min(v.pages) };
             let start = if n == 0 { 0 } else { v.page.saturating_sub(n / 2).min(v.pages - n) };
             for j in 0..n {
                 let i = start + j;
@@ -1421,14 +1502,14 @@ impl App {
                         ui.painter().image(t.id(), r, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
                     }
                     None => {
-                        ui.painter().rect_filled(r, cr(1.0), Color32::from_gray(250));
+                        ui.painter().rect_filled(r, cr(1.0), papier(v.teinte));
                         if !v.pending.contains(&(i, MINI_PAGE)) {
                             v.pending.insert((i, MINI_PAGE));
                             let _ = v.w.req.send((i, MINI_PAGE));
                         }
                     }
                 }
-                if i == v.page {
+                if v.ligne(v.page) == v.ligne(i) {
                     ui.painter().rect_stroke(r.expand(4.0), cr(4.0), Stroke::new(2.0, p.accent), egui::StrokeKind::Inside);
                 }
                 if hits.contains(&i) {
@@ -1441,6 +1522,21 @@ impl App {
                 resp.on_hover_text(tr!("page {p}", p = i + 1));
             }
         }
+        if cbz {
+            let cpt = self.compteur(ui, la, la.y(748.0), &format!("{}", pages.0 + 1), 120.0, &format!("/ {}", pages.1));
+            if gauche > la.x0 {
+                let a = Rect::from_min_size(pos2(la.x0, cpt.top() - 58.0), vec2(36.0, 36.0));
+                let b = a.translate(vec2(42.0, 0.0));
+                self.verre(ui, a.union(b), 4.0);
+                if btn(ui, "pprec", a, Genre::Icone, false, inv, "", Some(Icon::ArrowLeft), tr!("Page précédente (←)"), &p).clicked() {
+                    acts.push(Act::PageCbz(-1));
+                }
+                if btn(ui, "psuiv", b, Genre::Icone, false, inv, "", Some(Icon::ArrowRight), tr!("Page suivante (→)"), &p).clicked() {
+                    acts.push(Act::PageCbz(1));
+                }
+            }
+            return;
+        }
         // bas à gauche : page d'affiche et navigation ; bas à droite : conversion
         let ymb = ec.bottom() - 56.0 * la.sy.min(1.0);
         if is_pdf {
@@ -1450,7 +1546,8 @@ impl App {
                 self.a_convertir(ui, la.x1, ymb, inv, acts);
                 return;
             }
-            let ym = cpt.top() - 26.0;
+            let ym = cpt.top() - 42.0;
+            self.verre(ui, Rect::from_min_size(pos2(la.x0, ym - 60.0), vec2(262.0, 78.0)), 6.0);
             let mut x = la.x0;
             let View::Pdf(v) = &mut self.tabs[self.active].view else { return };
             let ico = |ui: &Ui, x: &mut f32, id: &str, ic: Icon, actif: bool, info: &str| -> bool {
@@ -1459,10 +1556,10 @@ impl App {
                 btn(ui, id, r, Genre::Icone, actif, inv, "", Some(ic), info, &p).clicked()
             };
             if ico(ui, &mut x, "pprec", Icon::ArrowLeft, false, tr!("Page précédente (←)")) {
-                v.scroll_to = Some(v.page.saturating_sub(1));
+                v.tourner(false);
             }
             if ico(ui, &mut x, "psuiv", Icon::ArrowRight, false, tr!("Page suivante (→)")) {
-                v.scroll_to = Some((v.page + 1).min(v.pages.saturating_sub(1)));
+                v.tourner(true);
             }
             x += 22.0;
             if ico(ui, &mut x, "cherche", Icon::Search, v.find_open, tr!("Rechercher (Ctrl+F)")) {
@@ -1477,8 +1574,51 @@ impl App {
             if z.clicked() {
                 v.zoom = 1.0;
             }
+            // rangée du dessus : sommaire, double page, teinte de lecture
+            let mut x = la.x0;
+            let ico = |ui: &Ui, x: &mut f32, id: &str, ic: Icon, actif: bool, info: &str| -> bool {
+                let r = Rect::from_min_size(pos2(*x, ym - 60.0), vec2(36.0, 36.0));
+                *x += 42.0;
+                btn(ui, id, r, Genre::Icone, actif, inv, "", Some(ic), info, &p).clicked()
+            };
+            if ico(ui, &mut x, "sommaire", Icon::ListView, v.som_open, tr!("Sommaire")) {
+                v.som_open = !v.som_open;
+            }
+            if ico(ui, &mut x, "double", Icon::Panel, v.double, tr!("Deux pages côte à côte")) {
+                self.s.pdf_double = !self.s.pdf_double;
+            }
+            let t = super::commands::teintes();
+            let n = self.s.pdf_teinte as usize % t.len();
+            if ico(ui, &mut x, "teinte", t[n].1, n > 0, &tr!("{t} · clic : changer", t = t[n].0)) {
+                self.s.pdf_teinte = ((n + 1) % t.len()) as u8;
+            }
         }
         self.a_convertir(ui, la.x1, ymb, inv, acts);
+    }
+
+    // ---------- Archive : son contenu ----------
+
+    fn a_zip(&mut self, ui: &mut Ui, la: &La, chrome: bool, acts: &mut Vec<Act>) {
+        let p = self.pal;
+        let inv = self.inv();
+        let t = &self.tabs[self.active];
+        let (dossier, titre, ext, size) = (Self::dossier_de(&t.path), t.name(), kind::ext(&t.path).to_uppercase(), t.size);
+        let ic = self.icones_haut(ui, la, inv, acts, false);
+        self.onglets(ui, la, ic.left() - 20.0, acts);
+        let mut infos = vec![ext, kind::human_size(size)];
+        if let View::Zip(z) = &t.view {
+            infos.push(tr!("{n} fichier|{n} fichiers", n = z.len()));
+            infos.push(tr!("{t} une fois décompressé", t = kind::human_size(z.iter().map(|e| e.taille).sum())));
+        }
+        let h = if chrome { self.entete(ui, la, &dossier, &titre, 44.0, la.x1 - la.x0 - 200.0, &infos) } else { Rect::from_min_size(la.ec.min, vec2(0.0, 30.0)) };
+        let zone = Rect::from_min_max(pos2(la.x0 - 12.0, h.bottom() + 22.0), pos2(la.x1 + 12.0, la.ec.bottom() - 32.0));
+        Self::panneau_texte(&self.hab, ui, zone);
+        match &self.tabs[self.active].view {
+            View::Zip(z) => liste_zip(ui, zone.shrink2(vec2(12.0, 10.0)), z, &p),
+            _ => {
+                texte(ui, zone.center(), Align2::CENTER_CENTER, tr!("Ouverture de l'archive…"), f(15.0), p.muted);
+            }
+        }
     }
 
     // ---------- Texte et code ----------
@@ -1543,6 +1683,73 @@ impl App {
             }
         }
     }
+}
+
+/// Couleur du papier d'une page PDF dans cette teinte de lecture.
+fn papier(teinte: u8) -> Color32 {
+    let [r, g, b] = crate::pdf::TEINTES[teinte as usize % crate::pdf::TEINTES.len()].1;
+    Color32::from_rgb(r, g, b)
+}
+
+/// Sommaire d'un PDF : titres en retrait selon leur niveau, celui de la page lue en accent.
+fn sommaire(ui: &mut Ui, r: Rect, v: &mut PdfV, p: &Palette) {
+    let Some(s) = &v.som else {
+        texte(ui, r.left_top() + vec2(0.0, 6.0), Align2::LEFT_TOP, tr!("Lecture du sommaire…"), f(13.0), p.muted);
+        return;
+    };
+    let fin = v.ligne(v.page).1;
+    let ici = s.iter().rposition(|e| e.2 <= fin);
+    let mut aller = None;
+    ui.scope_builder(UiBuilder::new().max_rect(r), |ui| {
+        ui.spacing_mut().item_spacing.y = 0.0;
+        egui::ScrollArea::vertical().id_salt("sommaire").auto_shrink([false, false]).show_rows(ui, 25.0, s.len(), |ui, lignes| {
+            for i in lignes {
+                let (niveau, titre, page) = &s[i];
+                let (l, resp) = ui.allocate_exact_size(vec2(ui.available_width() - 12.0, 25.0), Sense::click());
+                let y = l.center().y;
+                let sel = ici == Some(i);
+                if sel {
+                    ui.painter().rect_filled(Rect::from_center_size(pos2(l.left() + 1.5, y), vec2(2.5, 16.0)), CornerRadius::ZERO, p.accent);
+                }
+                let n = texte(ui, pos2(l.right(), y), Align2::RIGHT_CENTER, &format!("{}", page + 1), mono(12.0), p.muted);
+                let x = l.left() + 12.0 + 14.0 * (*niveau).min(4) as f32;
+                let c = if sel || resp.hovered() || *niveau == 0 { p.text } else { p.muted };
+                texte_max(ui, pos2(x, y), Align2::LEFT_CENTER, titre, if *niveau == 0 || sel { fb(13.5) } else { f(13.5) }, c, n.left() - x - 12.0);
+                if resp.clicked() {
+                    aller = Some(*page);
+                }
+            }
+        });
+    });
+    if aller.is_some() {
+        v.scroll_to = aller;
+    }
+}
+
+/// Contenu d'une archive : icône, nom, dossier en gris, taille, date. Seules les lignes visibles
+/// sont dessinées.
+pub(super) fn liste_zip(ui: &mut Ui, r: Rect, z: &[crate::archive::Entree], p: &Palette) {
+    if z.is_empty() {
+        texte(ui, r.center(), Align2::CENTER_CENTER, tr!("Archive vide"), f(15.0), p.muted);
+        return;
+    }
+    ui.scope_builder(UiBuilder::new().max_rect(r), |ui| {
+        ui.spacing_mut().item_spacing.y = 0.0;
+        egui::ScrollArea::vertical().id_salt("zip").auto_shrink([false, false]).show_rows(ui, 28.0, z.len(), |ui, lignes| {
+            for e in &z[lignes] {
+                let (l, _) = ui.allocate_exact_size(vec2(ui.available_width() - 12.0, 28.0), Sense::hover());
+                let y = l.center().y;
+                icone(ui, pos2(l.left() + 10.0, y), 16.0, Icon::for_extension(&kind::ext(Path::new(&e.nom))), p.muted);
+                texte(ui, pos2(l.right(), y), Align2::RIGHT_CENTER, &e.date, mono(12.0), p.muted);
+                let t = texte(ui, pos2(l.right() - 150.0, y), Align2::RIGHT_CENTER, &kind::human_size(e.taille), mono(12.0), p.text);
+                let (dir, nom) = e.nom.rsplit_once('/').unwrap_or(("", &e.nom));
+                let n = texte_max(ui, pos2(l.left() + 30.0, y), Align2::LEFT_CENTER, nom, f(14.0), p.text, t.left() - l.left() - 50.0);
+                if !dir.is_empty() {
+                    texte_max(ui, pos2(n.right() + 12.0, y), Align2::LEFT_CENTER, dir, f(12.5), p.muted, t.left() - n.right() - 32.0);
+                }
+            }
+        });
+    });
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1814,6 +2021,22 @@ pub(super) fn video_dans(ui: &mut Ui, area: Rect, m: &mut MedV, p: &Palette, bas
     }
 }
 
+/// Texture de l'image (refaite après une modification) ; `None` tant que rien n'est décodé.
+pub(super) fn texture_image(ui: &Ui, v: &mut ImgV) -> Option<egui::TextureId> {
+    if v.orig.0 == 0 {
+        return None;
+    }
+    if v.dirty || v.tex.is_none() {
+        let ci = match &v.disp {
+            Some(ci) => ci.clone(),
+            None => ColorImage::from_rgba_unmultiplied([v.img.width() as usize, v.img.height() as usize], v.img.as_raw()),
+        };
+        v.tex = Some(ui.ctx().load_texture("image", ci, TextureOptions::LINEAR));
+        v.dirty = false;
+    }
+    v.tex.as_ref().map(|t| t.id())
+}
+
 /// Image dans `area` : ajustée (ou zoomée et déplaçable), damier sous la transparence. En
 /// rognage (B), cadre à poignées : angles = redimensionner, dedans = déplacer, dehors = tracer
 /// un nouveau cadre ; proportion imposée par `ratio` (largeur / hauteur). Renvoie (échelle en
@@ -1827,14 +2050,7 @@ pub(super) fn image_canvas(ui: &mut Ui, area: Rect, v: &mut ImgV, p: &Palette, r
         texte(ui, area.center(), Align2::CENTER_CENTER, tr!("Chargement…"), f(15.0), p.muted);
         return None;
     }
-    if v.dirty || v.tex.is_none() {
-        let ci = match &v.disp {
-            Some(ci) => ci.clone(),
-            None => ColorImage::from_rgba_unmultiplied([v.img.width() as usize, v.img.height() as usize], v.img.as_raw()),
-        };
-        v.tex = Some(ui.ctx().load_texture("image", ci, TextureOptions::LINEAR));
-        v.dirty = false;
-    }
+    let fixe = texture_image(ui, v)?;
     let tex_id = if animated {
         let total: f32 = v.anim.iter().map(|a| a.1).sum();
         let mut t = v.anim_t0.elapsed().as_secs_f32() % total.max(0.01);
@@ -1849,7 +2065,7 @@ pub(super) fn image_canvas(ui: &mut Ui, area: Rect, v: &mut ImgV, p: &Palette, r
         }
         v.anim_tex[idx].id()
     } else {
-        v.tex.as_ref()?.id()
+        fixe
     };
     let (iw, ih) = (v.dims().0 as f32, v.dims().1 as f32);
     let ppp = ui.ctx().pixels_per_point();
@@ -2087,25 +2303,32 @@ pub(super) fn pdf_pages(ui: &mut Ui, area: Rect, v: &mut PdfV, p: &Palette, plei
     }
     let ppp = ui.ctx().pixels_per_point();
     let (pw0, ph0) = v.sizes.first().copied().unwrap_or((595.0, 842.0));
-    let base = if pleine { (area.height() * pw0 / ph0).min(area.width()) } else { (area.width() - 24.0).min(900.0) };
+    const ENTRE: f32 = 10.0;
+    let large = if v.double { (area.width() - ENTRE) / 2.0 } else { area.width() };
+    let base = if pleine { (area.height() * pw0 / ph0).min(large) } else { (large - 24.0).min(900.0) };
     let w = base * v.zoom;
     let mut first_visible = None;
     let scroll_to = v.scroll_to.take();
     ui.scope_builder(UiBuilder::new().max_rect(area), |ui| {
         egui::ScrollArea::both().id_salt("pdf").auto_shrink([false, false]).scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded).show(ui, |ui| {
             ui.vertical_centered(|ui| {
+                let hauteur = |i: u32| v.sizes.get(i as usize).map_or(w * 1.294, |(pw, ph)| w * ph / pw);
+                let mut ligne = Rect::NOTHING;
                 for i in 0..v.pages {
-                    let (pw, ph) = v.sizes.get(i as usize).copied().unwrap_or((612.0, 792.0));
-                    let h = w * ph / pw;
-                    let (rect, _) = ui.allocate_exact_size(vec2(w, h), Sense::hover());
-                    if scroll_to == Some(i) {
-                        ui.scroll_to_rect(rect, Some(Align::TOP));
+                    let (a, b) = v.ligne(i);
+                    if i == a {
+                        let n = (b - a + 1) as f32;
+                        (ligne, _) = ui.allocate_exact_size(vec2(w * n + ENTRE * (n - 1.0), hauteur(a).max(hauteur(b))), Sense::hover());
+                        if scroll_to.is_some_and(|s| (a..=b).contains(&s)) {
+                            ui.scroll_to_rect(ligne, Some(Align::TOP));
+                        }
                     }
+                    let rect = Rect::from_min_size(ligne.min + vec2((i - a) as f32 * (w + ENTRE), 0.0), vec2(w, hauteur(i)));
                     if ui.is_rect_visible(rect) {
                         if first_visible.is_none() && rect.bottom() > area.top() + area.height() * 0.4 {
                             first_visible = Some(i);
                         }
-                        ui.painter().rect_filled(rect, cr(2.0), Color32::WHITE);
+                        ui.painter().rect_filled(rect, cr(2.0), papier(v.teinte));
                         let want = (((w * ppp) / 256.0).ceil() as u32 * 256).clamp(256, 4096);
                         match v.tex.get(&i) {
                             Some((tw, tex)) => {
@@ -2124,7 +2347,9 @@ pub(super) fn pdf_pages(ui: &mut Ui, area: Rect, v: &mut PdfV, p: &Palette, plei
                             }
                         }
                     }
-                    ui.add_space(16.0);
+                    if i == b {
+                        ui.add_space(16.0);
+                    }
                 }
             });
         });

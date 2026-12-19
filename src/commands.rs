@@ -7,6 +7,11 @@ use socle::icons::Icon;
 use socle::tr;
 use socle::ui::Command;
 
+/// Teintes de lecture d'un PDF, dans l'ordre de `pdf::TEINTES`.
+pub(super) fn teintes() -> [(&'static str, Icon); 3] {
+    [(tr!("Lecture claire"), Icon::Sun), (tr!("Lecture sépia"), Icon::Eye), (tr!("Lecture sombre"), Icon::Moon)]
+}
+
 impl App {
     pub(crate) fn commands(&self) -> Vec<Command> {
         let mut v = Vec::new();
@@ -17,6 +22,13 @@ impl App {
         v.push(Command::new("close", tr!("Fermer l'onglet")).group(f).keys(self.touche("fermer")).icon(Icon::Close).enabled(has));
         v.push(Command::new("next", tr!("Fichier suivant du dossier")).group(f).keys("PgSuiv").icon(Icon::Next).enabled(has));
         v.push(Command::new("prev", tr!("Fichier précédent du dossier")).group(f).keys("PgPréc").icon(Icon::Back).enabled(has));
+        v.push(Command::new("supprimer", tr!("Mettre à la corbeille")).group(f).keys(self.touche("supprimer")).icon(Icon::Trash).enabled(has));
+        v.push(Command::new("renommer", tr!("Renommer…")).group(f).keys(self.touche("renommer")).icon(Icon::Edit).enabled(has));
+        v.push(Command::new("montrer", info_montrer()).group(f).keys(self.touche("montrer")).icon(Icon::Folder).enabled(has));
+        v.push(Command::new("chemin", tr!("Copier le chemin")).group(f).keys(self.touche("chemin")).icon(Icon::Link).enabled(has));
+        if let Some(a) = &self.annulable {
+            v.push(Command::new("defaire", a.libelle()).group(f).keys(self.touche("annuler")).icon(Icon::Undo));
+        }
         v.push(Command::new("openwith", tr!("Ajouter à « Ouvrir avec » de Windows")).group(f));
         v.push(Command::new("dossier", tr!("Convertir un dossier…")).group(f).icon(Icon::Folder));
         v.push(Command::new("update", tr!("Vérifier les mises à jour")).group(f).icon(Icon::Refresh));
@@ -35,6 +47,7 @@ impl App {
                 v.push(Command::new("img:Pivoter à droite", tr!("Pivoter à droite")).group(g).keys(self.touche("pivoterd")).icon(Icon::RotR));
                 v.push(Command::new("img:Miroir horizontal", tr!("Miroir horizontal")).group(g).icon(Icon::FlipH));
                 v.push(Command::new("img:Miroir vertical", tr!("Miroir vertical")).group(g).icon(Icon::FlipV));
+                v.push(Command::new("comparer", if self.cmp.is_some() { tr!("Quitter la comparaison") } else { tr!("Comparer deux images") }).group(g).keys(self.touche("comparer")).icon(Icon::Half));
                 v.push(Command::new("crop", tr!("Rogner")).group(g).icon(Icon::Crop));
                 v.push(Command::new("img:Réduire 50 %", tr!("Réduire à 50 %")).group(g));
                 v.push(Command::new("img:Limiter à 1920 px", tr!("Limiter à 1920 px")).group(g));
@@ -42,6 +55,14 @@ impl App {
                 v.push(Command::new("undo", tr!("Annuler la modification")).group(g).keys(self.touche("annuler")).icon(Icon::Undo));
                 v.push(Command::new("savecopy", tr!("Enregistrer une copie")).group(g).keys("Ctrl+S").icon(Icon::Save));
                 v.push(Command::new("replace", tr!("Remplacer l'original")).group(g).keys("Ctrl+Maj+S"));
+            }
+            Some(Kind::Pdf) => {
+                let g = "PDF";
+                v.push(Command::new("sommaire", tr!("Sommaire")).group(g).icon(Icon::ListView));
+                v.push(Command::new("double", if self.s.pdf_double { tr!("Une page à la fois") } else { tr!("Deux pages côte à côte") }).group(g).icon(Icon::Panel));
+                for (i, (lab, ic)) in teintes().into_iter().enumerate() {
+                    v.push(Command::new(format!("teinte:{i}"), lab).group(g).icon(ic).enabled(self.s.pdf_teinte as usize != i));
+                }
             }
             Some(Kind::Text) => {
                 v.push(Command::new("save", tr!("Enregistrer")).group(tr!("Texte")).keys("Ctrl+S").icon(Icon::Save));
@@ -59,6 +80,14 @@ impl App {
                 v.push(Command::new("extract", tr!("Extraire la sélection")).group(tr!("Montage")).keys("Ctrl+S").icon(Icon::Scissors));
                 v.push(Command::new("cut_fast", tr!("Couper la sélection (rapide)")).group(tr!("Montage")).icon(Icon::Scissors));
                 v.push(Command::new("cut_exact", tr!("Couper la sélection (précis)")).group(tr!("Montage")).icon(Icon::Scissors));
+                if let Some(View::Media(m)) = self.tabs.get(self.active).map(|t| &t.view) {
+                    for (i, x) in m.pistes.iter().enumerate() {
+                        v.push(Command::new(format!("piste:{i}"), tr!("Piste audio : {p}", p = x.nom)).group(g).icon(Icon::Audio).enabled(!x.active));
+                    }
+                    for (f, n) in &m.st_pistes {
+                        v.push(Command::new(format!("st:{f}"), tr!("Sous-titres : {l}", l = n)).group(g).icon(Icon::Subs).enabled(!m.subs_on || m.st_choix != Some(*f)));
+                    }
+                }
                 if kind == Some(Kind::Video) {
                     v.push(Command::new("capture", tr!("Capturer l'image en PNG")).group(g).keys(self.touche("capture")).icon(Icon::Camera));
                     v.push(Command::new("subs", tr!("Sous-titres oui / non")).group(g).keys(self.touche("soustitres")).icon(Icon::Subs));
@@ -102,6 +131,19 @@ impl App {
             "close" => self.close(self.active),
             "next" => self.neighbour(ctx, 1),
             "prev" => self.neighbour(ctx, -1),
+            "supprimer" => self.supprimer_fichier(ctx),
+            "renommer" => self.ouvrir_renommer(),
+            "montrer" => self.montrer_fichier(),
+            "chemin" => self.copier_chemin(ctx),
+            "subs" => self.basculer_sous_titres(),
+            "comparer" => self.comparer(),
+            "sommaire" => {
+                if let Some(View::Pdf(v)) = self.tabs.get_mut(self.active).map(|t| &mut t.view) {
+                    v.som_open = !v.som_open;
+                }
+            }
+            "double" => self.s.pdf_double = !self.s.pdf_double,
+            "defaire" => self.annuler_fichier(),
             "openwith" => match winx::register_open_with() {
                 Ok(n) => self.toasts.ok(tr!("Inscrit pour {n} extensions : clic droit › Ouvrir avec › Viewer", n = n)),
                 Err(e) => self.toasts.error(e),
@@ -148,7 +190,13 @@ impl App {
                 self.toasts.error(tr!("Pas de sous-titres : glissez un fichier .srt ou .vtt sur la vidéo pour y chercher une phrase."));
             }
             _ => {
-                if let Some(what) = id.strip_prefix("img:") {
+                if let Some(f) = id.strip_prefix("st:").and_then(|n| n.parse().ok()) {
+                    self.choisir_sous_titres(Some(f));
+                } else if let Some(i) = id.strip_prefix("piste:").and_then(|n| n.parse().ok()) {
+                    self.choisir_piste(i);
+                } else if let Some(n) = id.strip_prefix("teinte:").and_then(|n| n.parse().ok()) {
+                    self.s.pdf_teinte = n;
+                } else if let Some(what) = id.strip_prefix("img:") {
                     self.edit_image(what);
                 } else if let Some(i) = id.strip_prefix("conv:").and_then(|i| i.parse::<usize>().ok()) {
                     let tg = self.tabs.get(self.active).and_then(|t| convert::targets(t.kind, &kind::ext(&t.path)).get(i).copied());
@@ -164,12 +212,6 @@ impl App {
 
     fn media_command(&mut self, id: &str) {
         let Some(t) = self.tabs.get_mut(self.active) else { return };
-        if id == "subs" {
-            if let View::Media(m) = &mut t.view {
-                m.subs_on = !m.subs_on;
-            }
-            return;
-        }
         if id == "keepall" {
             t.sel = (None, None);
             return;

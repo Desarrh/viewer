@@ -130,6 +130,31 @@ impl Gpu {
     }
 }
 
+/// Piste audio d'un fichier qui en a plusieurs.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Piste {
+    pub flux: u32,
+    pub nom: String,
+    pub active: bool,
+}
+
+/// Nom de la langue dans cette langue (« Français », « English ») pour « fre », « fr » ou « fr-FR » ; le code tel quel si Windows ne le connaît pas.
+fn nom_langue(code: &str) -> String {
+    use windows::Win32::Globalization::{GetLocaleInfoEx, LOCALE_SNATIVELANGUAGENAME};
+    // Matroska emploie des codes à 3 lettres (deux formes pour certains) ; Windows veut les 2 lettres
+    const CODES: &str = "ara ar,bul bg,cat ca,ces cs,cze cs,chi zh,zho zh,dan da,deu de,ger de,dut nl,nld nl,ell el,gre el,eng en,fas fa,per fa,fin fi,fra fr,fre fr,heb he,hin hi,hrv hr,hun hu,ind id,ita it,jpn ja,kor ko,nor no,pol pl,por pt,ron ro,rum ro,rus ru,slk sk,slo sk,spa es,swe sv,tha th,tur tr,ukr uk,vie vi";
+    let c = match CODES.split(',').find_map(|x| x.strip_prefix(code)?.strip_prefix(' ')) {
+        Some(c) => c,
+        None if code.len() == 3 => return code.to_string(),
+        None => code,
+    };
+    let mut b = [0u16; 96];
+    let n = unsafe { GetLocaleInfoEx(&HSTRING::from(c), LOCALE_SNATIVELANGUAGENAME, Some(&mut b)) };
+    let s = String::from_utf16_lossy(&b[..(n as usize).saturating_sub(1)]);
+    let mut l = s.chars();
+    l.next().map_or_else(|| code.to_string(), |f| f.to_uppercase().chain(l).collect())
+}
+
 pub struct Player {
     engine: IMFMediaEngine,
     gpu: Option<Gpu>,
@@ -384,6 +409,45 @@ impl Player {
                 out.extend(row.as_chunks::<4>().0.iter().map(|p| u32::from_le_bytes([p[0], p[1], p[2], 0])));
             }
             Some((w, h, out))
+        }
+    }
+
+    /// Pistes audio du fichier (à demander une fois `ready`). `titres` : prendre aussi leur titre
+    /// (pas pour un MP4, où Windows y laisse traîner des caractères au hasard).
+    pub fn pistes(&self, titres: bool) -> Vec<Piste> {
+        let Some(ex) = &self.ex else { return Vec::new() };
+        let mut v = Vec::new();
+        unsafe {
+            for flux in 0..ex.GetNumberOfStreams().unwrap_or(0) {
+                let audio = ex.GetStreamAttribute(flux, &MF_MT_MAJOR_TYPE).is_ok_and(|p| {
+                    let i = &p.Anonymous.Anonymous;
+                    i.vt == windows::Win32::System::Variant::VT_CLSID && !i.Anonymous.puuid.is_null() && *i.Anonymous.puuid == MFMediaType_Audio
+                });
+                if !audio {
+                    continue;
+                }
+                let txt = |k: &GUID| ex.GetStreamAttribute(flux, k).ok().map(|p| p.to_string()).filter(|s| !s.is_empty() && s != "und");
+                let (langue, titre) = (txt(&MF_SD_LANGUAGE).map(|l| nom_langue(&l)), txt(&MF_SD_STREAM_NAME).filter(|_| titres));
+                let nom = match (langue, titre) {
+                    (Some(l), Some(t)) if !t.eq_ignore_ascii_case(&l) => format!("{l} · {t}"),
+                    (Some(l), _) => l,
+                    (None, Some(t)) => t,
+                    _ => socle::tr!("Piste {n}", n = v.len() + 1),
+                };
+                v.push(Piste { flux, nom, active: ex.GetStreamSelection(flux).is_ok_and(|b| b.as_bool()) });
+            }
+        }
+        v
+    }
+
+    /// Fait entendre cette piste audio à la place des autres ; la lecture continue au même endroit.
+    pub fn choisir_piste(&mut self, flux: u32) -> Result<()> {
+        let Some(ex) = &self.ex else { return Ok(()) };
+        unsafe {
+            for p in self.pistes(false) {
+                ex.SetStreamSelection(p.flux, p.flux == flux)?;
+            }
+            ex.ApplyStreamSelections()
         }
     }
 
@@ -945,4 +1009,48 @@ pub fn cut_mp3(src: &str, out: &str, t0: f64, t1: f64) -> std::result::Result<()
         }
     }
     std::fs::write(out, res).map_err(|e| e.to_string())
+}
+
+/// Pistes de sous-titres texte intégrées (MKV, WEBM) : (numéro, nom), pour un menu.
+pub fn pistes_texte(path: &std::path::Path) -> Vec<(u64, String)> {
+    if !matches!(crate::kind::ext(path).as_str(), "mkv" | "webm") {
+        return Vec::new();
+    }
+    let mut v: Vec<(u64, String)> = Vec::new();
+    for p in crate::mkv::pistes(path) {
+        let langue = (!p.langue.is_empty() && p.langue != "und").then(|| nom_langue(&p.langue));
+        let nom = match (langue, p.titre) {
+            (Some(l), t) if t.is_empty() || t.to_lowercase().starts_with(&l.to_lowercase()) => if t.is_empty() { l } else { t },
+            (Some(l), t) => format!("{l} · {t}"),
+            (None, t) if !t.is_empty() => t,
+            _ => socle::tr!("Piste {n}", n = v.len() + 1),
+        };
+        v.push((p.numero, nom));
+    }
+    v
+}
+
+/// `--pistes <fichier>` : sous-titres intégrés, et temps de lecture.
+#[cfg(feature = "dev")]
+pub fn sonde_pistes(path: &str) {
+    let p = std::path::Path::new(path);
+    for (n, nom) in pistes_texte(p) {
+        let t = std::time::Instant::now();
+        let mut c = Vec::new();
+        crate::mkv::lire(p, n, &socle::Cancel::new(), &mut |x| {
+            c.push(x);
+            true
+        });
+        println!("{nom} : {} répliques en {:?}, {:?}", c.len(), t.elapsed(), c.iter().take(3).map(|c| (c.start, c.end, c.text.as_str())).collect::<Vec<_>>());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn noms_de_langues() {
+        for (c, n) in [("fre", "Français"), ("fra", "Français"), ("fr", "Français"), ("eng", "English"), ("jpn", "日本語"), ("xyz", "xyz")] {
+            assert_eq!(super::nom_langue(c), n, "{c}");
+        }
+    }
 }

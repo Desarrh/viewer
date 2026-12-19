@@ -4,16 +4,19 @@
 #![allow(clippy::type_complexity, clippy::too_many_arguments, clippy::needless_range_loop, clippy::chunks_exact_to_as_chunks)]
 
 mod app;
+mod archive;
 mod clip;
 mod convert;
 mod docx;
 mod editor;
+mod fichier;
 pub use socle::icons;
 mod kind;
 mod lot;
 mod md;
 mod meta;
 mod media;
+mod mkv;
 mod moments;
 mod montage;
 mod pdfgen;
@@ -729,6 +732,10 @@ fn dev_cli(args: &[String]) {
         testgen::generate(std::path::Path::new(&args[1]), (n(2, 5120), n(3, 1440), n(4, 60), n(5, 60)), &|l| println!("{l}"));
         std::process::exit(0);
     }
+    if args.first().map(|a| a == "--pistes").unwrap_or(false) && args.len() > 1 {
+        media::sonde_pistes(&args[1]);
+        std::process::exit(0);
+    }
     if args.first().map(|a| a == "--thumbs").unwrap_or(false) && args.len() > 1 {
         media::init_thread();
         let t0 = std::time::Instant::now();
@@ -1003,7 +1010,7 @@ fn main() {
             .into_iter()
             .map(|t| serde_json::json!({ "ext": t.ext(), "label": t.label(), "detail": t.hint(k) }))
             .collect();
-        let out = serde_json::json!({ "version": env!("CARGO_PKG_VERSION"), "ext": ext, "supported": dossier || kind::par_defaut(&p), "folder": dossier, "explicit_only": kind::NAVIGATEUR.contains(&ext.as_str()), "targets": targets });
+        let out = serde_json::json!({ "version": env!("CARGO_PKG_VERSION"), "ext": ext, "supported": dossier || kind::par_defaut(&p), "folder": dossier, "explicit_only": kind::supported(&p) && !kind::par_defaut(&p), "targets": targets });
         println!("{out}");
         std::process::exit(0);
     }

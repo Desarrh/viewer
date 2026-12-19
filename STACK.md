@@ -27,7 +27,7 @@ Sous Windows, ouvrir, retoucher un peu et convertir un fichier demande une appli
 - Deux façons de voir un fichier : **A « Onde »** pour regarder (par défaut) et **B « Table »** pour retoucher et convertir (§4). Habillage du socle (fond d'image, verre, thème Sombre / Clair / Comme Windows / Personnalisé). Interface en français et en anglais.
 
 ### Non-objectifs
-Pas d'édition de PDF ni de Word (lecture et conversion seulement), pas de sortie WEBM, pas de pistes de sous-titres intégrées aux MKV/MP4, pas d'OCR dans la v0.4 (piste B8), pas d'installeur, pas de version macOS ou Linux.
+Pas d'édition de PDF ni de Word (lecture et conversion seulement), pas de sortie WEBM, pas de sous-titres intégrés aux MP4 ni en images (PGS, VobSub), pas d'OCR dans la v0.4 (piste B8), pas d'installeur, pas de version macOS ou Linux.
 
 ## 2. Stack
 
@@ -70,6 +70,10 @@ Pas d'édition de PDF ni de Word (lecture et conversion seulement), pas de sorti
 | `pdf.rs` | Rendu des pages PDF dans un fil (file bornée), texte des pages |
 | `pdfgen.rs` | Écriture de PDF (texte, Word, images, mode « document scanné »), export Word par COM |
 | `docx.rs` | Lecture d'un .docx (paragraphes, styles, listes, tableaux, images), export TXT, MD ou HTML |
+| `mkv.rs` | Sous-titres texte intégrés aux MKV : lecteur Matroska maison (en-têtes et blocs de la piste voulue ; 1 s pour 1,8 Go) |
+| `archive.rs` | ZIP : liste du contenu ; CBZ : pages décodées en mémoire |
+| `fichier.rs`, `fichiers.rs` | Corbeille (jamais d'effacement définitif), renommer, montrer dans Files ; côté interface : fenêtre Renommer, annulation |
+| `comparer.rs` | Deux images côte à côte, zoom et déplacement communs (M) |
 | `subs.rs` | Sous-titres SRT / VTT : lecture, réplique à l'instant t, recherche (L1) |
 | `wic.rs` | `open_any` (décodage complet par le socle) et aperçu réduit rapide par WIC |
 | `clip.rs` | Image vers le presse-papiers (DIB) |
@@ -218,7 +222,7 @@ Commentaires et messages en français ; fonctions de dessin libres (`fn draw_x(u
 - **Formats** : pas de sortie WEBM (Windows n'a pas d'encodeur VP9). HEIC, AVIF, JPEG XL demandent une extension du Store (HEIC non testé sur la machine de dev). Pas de PNM.
 - **PDF** : la recherche saute à la page sans surligner le mot ; pas de sélection à la souris ; rien sur les PDF scannés.
 - **Word → PDF sans Word** : mise en page simple (polices standard).
-- **L1** ne cherche que dans les sous-titres externes. **L2** se fie au son seul (une musique forte compte aussi) ; le cache n'est pas versionné.
+- **L1** cherche dans les sous-titres externes et ceux des MKV. **L2** se fie au son seul (une musique forte compte aussi) ; le cache n'est pas versionné.
 - **GIF animés** : textures limitées à 200 Mo.
 - **Fils sans ordonnanceur commun** : chaque PDF ouvert a son fil et son document WinRT (pas de limite du nombre d'onglets PDF) ; forme d'onde, vignettes, points forts et texte PDF tournent en parallèle sans priorité. Piste : un pool borné avec priorité à l'onglet visible.
 - **Moteur vidéo dans le processus** : la fenêtre de travail ne rend jamais le pilote graphique ; piste : un processus enfant jetable pour la vidéo (coûts : protocole, focus, plein écran).

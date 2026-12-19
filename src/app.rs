@@ -14,6 +14,10 @@ mod ui;
 mod commands;
 #[path = "dialogues.rs"]
 mod dialogues;
+#[path = "comparer.rs"]
+mod comparer;
+#[path = "fichiers.rs"]
+mod fichiers;
 #[path = "app_b.rs"]
 mod table;
 
@@ -64,6 +68,11 @@ pub struct Settings {
     /// Raccourcis changés par l'utilisateur : identifiant → touches (« » = aucun). Absent = celui
     /// par défaut (les réglages d'avant la v0.6.1 n'en ont pas : rien à convertir).
     pub raccourcis: std::collections::BTreeMap<String, String>,
+    /// PDF : deux pages côte à côte, et teinte de lecture (0 telle quelle, 1 sépia, 2 sombre)
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub pdf_double: bool,
+    #[serde(skip_serializing_if = "nul")]
+    pub pdf_teinte: u8,
 }
 
 /// Raccourcis réglables du lecteur (Réglages › Raccourcis) : (identifiant, nom, défaut).
@@ -73,13 +82,19 @@ pub fn raccourcis_lecteur(s: &Settings) -> Vec<socle::ui::raccourcis::Entree> {
     use egui::{Key as K, Modifiers as M};
     use socle::ui::raccourcis::{Entree, Raccourci};
     let maj = M::SHIFT;
-    let defauts: [(&str, &str, M, K); 23] = [
+    let ctrl_maj = M { shift: true, ..M::COMMAND };
+    let defauts: [(&str, &str, M, K); 28] = [
         ("table", tr!("Retoucher, convertir (B) / regarder (A)"), M::NONE, K::T),
         ("epuree", tr!("Vue épurée"), M::NONE, K::Tab),
         ("plein", tr!("Plein écran"), M::NONE, K::F),
         ("ouvrir", tr!("Ouvrir un fichier…"), M::COMMAND, K::O),
         ("fermer", tr!("Fermer l'onglet"), M::COMMAND, K::W),
         ("annuler", tr!("Annuler la modification"), M::COMMAND, K::Z),
+        ("supprimer", tr!("Mettre à la corbeille"), M::NONE, K::Delete),
+        ("renommer", tr!("Renommer…"), M::NONE, K::F2),
+        ("montrer", info_montrer(), ctrl_maj, K::E),
+        ("chemin", tr!("Copier le chemin"), ctrl_maj, K::C),
+        ("comparer", tr!("Comparer deux images"), M::NONE, K::M),
         ("lecture", tr!("Lecture / pause"), M::NONE, K::Space),
         ("recul10", tr!("Reculer de 10 s"), M::NONE, K::J),
         ("avance10", tr!("Avancer de 10 s"), M::NONE, K::L),
@@ -111,15 +126,25 @@ pub fn raccourcis_lecteur(s: &Settings) -> Vec<socle::ui::raccourcis::Entree> {
 }
 
 /// Identifiants des raccourcis réglables (chaînes statiques pour `keys`).
-const ID_TOUCHES: [&str; 23] = [
+const ID_TOUCHES: [&str; 28] = [
+    "supprimer", "renommer", "montrer", "chemin", "comparer",
     "table", "epuree", "plein", "ouvrir", "fermer", "annuler", "lecture", "recul10", "avance10", "imgprec", "imgsuiv", "debut", "fin", "toutgarder", "capture",
     "soustitres", "stmoins", "stplus", "fortsuiv", "fortprec", "exporter", "pivoterd", "pivoterg",
 ];
+
+/// « Afficher dans Files », ou dans l'Explorateur Windows si Files n'est pas là.
+fn info_montrer() -> &'static str {
+    if crate::fichier::files().is_some() { tr!("Afficher dans Files") } else { tr!("Afficher dans l'Explorateur") }
+}
 
 /// Accent des maquettes : ambre pour A (regarder) ; B (retoucher) passe au rouge tant que
 /// l'utilisateur garde cet accent.
 pub const ACCENT_A: u32 = 0xE8A33D;
 pub const ACCENT_B: u32 = 0xE5533C;
+
+fn nul(n: &u8) -> bool {
+    *n == 0
+}
 
 fn is_zero(n: &u64) -> bool {
     *n == 0
@@ -188,6 +213,66 @@ struct ImgV {
 }
 
 impl ImgV {
+    /// Vue vide : l'image arrive du fil lancé par `spawn_image_load`.
+    fn charger(src: ImgSrc, wake: Arc<dyn Fn() + Send + Sync>) -> ImgV {
+        let cancel = socle::Cancel::new(); // décodage arrêté si la vue disparaît
+        ImgV {
+            orig: (0, 0),
+            img: image::RgbaImage::new(1, 1),
+            tex: None,
+            dirty: false,
+            zoom: None,
+            crop: false,
+            crop_rect: None,
+            undo: Vec::new(),
+            history: Vec::new(),
+            frames: 1,
+            anim: Vec::new(),
+            anim_tex: Vec::new(),
+            anim_t0: Instant::now(),
+            pending: Some(spawn_image_load(src, wake, cancel.clone())),
+            _load: crate::moments::CancelOnDrop(cancel),
+            full: false,
+            disp: None,
+            fond_img: None,
+        }
+    }
+
+    /// Prend ce que le fil a déjà envoyé ; renvoie son erreur éventuelle.
+    fn recevoir(&mut self) -> Option<String> {
+        let mut err = None;
+        let mut fini = false;
+        if let Some(rx) = &self.pending {
+            while let Ok(m) = rx.try_recv() {
+                match m {
+                    ImgMsg::Preview(ci, orig) => {
+                        self.disp = Some(ci);
+                        self.orig = orig;
+                        self.dirty = true;
+                    }
+                    ImgMsg::Full(img, disp, anim) => {
+                        self.orig = img.dimensions();
+                        self.img = img;
+                        self.disp = Some(disp);
+                        self.frames = anim.len().max(1);
+                        self.anim = anim;
+                        self.full = true;
+                        self.dirty = true;
+                    }
+                    ImgMsg::Fond(i) => {
+                        self.fond_img = Some(Arc::new(i));
+                        fini = true;
+                    }
+                    ImgMsg::Err(e) => err = Some(e),
+                }
+            }
+        }
+        if fini {
+            self.pending = None;
+        }
+        err
+    }
+
     /// Taille affichée : réelle une fois chargée (modifications comprises), d'origine pendant le chargement.
     fn dims(&self) -> (u32, u32) {
         if self.full { self.img.dimensions() } else { self.orig }
@@ -214,13 +299,52 @@ fn display_copy(img: &image::RgbaImage) -> ColorImage {
     }
 }
 
+/// D'où vient une image : un fichier, ou une page d'un CBZ (archive, nom dans l'archive).
+enum ImgSrc {
+    Fichier(PathBuf),
+    Page(PathBuf, String),
+}
+
+/// Contenu d'une archive, lu dans un fil.
+enum Archive {
+    Zip(Vec<crate::archive::Entree>),
+    Cbz(Vec<String>),
+}
+
+/// Pages d'un CBZ : celle affichée, et la suivante déjà décodée.
+struct CbzV {
+    pages: Vec<String>,
+    page: usize,
+    img: ImgV,
+    suivante: Option<(usize, ImgV)>,
+}
+
+impl CbzV {
+    /// Va à la page `n` (bornée) : tout de suite si elle est déjà prête.
+    fn aller(&mut self, archive: &Path, n: usize, wake: &Arc<dyn Fn() + Send + Sync>) {
+        let n = n.min(self.pages.len().saturating_sub(1));
+        if n == self.page {
+            return;
+        }
+        self.page = n;
+        self.img = match self.suivante.take() {
+            Some((i, v)) if i == n => v,
+            _ => ImgV::charger(ImgSrc::Page(archive.to_path_buf(), self.pages[n].clone()), wake.clone()),
+        };
+    }
+}
+
 /// Décode une image dans un fil : aperçu rapide (gros JPEG), puis pleine définition
 /// et copie réduite pour l'écran.
-fn spawn_image_load(path: PathBuf, wake: Arc<dyn Fn() + Send + Sync>, cancel: socle::Cancel) -> Receiver<ImgMsg> {
+fn spawn_image_load(src: ImgSrc, wake: Arc<dyn Fn() + Send + Sync>, cancel: socle::Cancel) -> Receiver<ImgMsg> {
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
+        let (path, page) = match src {
+            ImgSrc::Fichier(p) => (p, None),
+            ImgSrc::Page(p, n) => (p, Some(n)),
+        };
         let ext = kind::ext(&path);
-        let big = std::fs::metadata(&path).map(|m| m.len() > 300_000).unwrap_or(false);
+        let big = page.is_none() && std::fs::metadata(&path).map(|m| m.len() > 300_000).unwrap_or(false);
         if big && matches!(ext.as_str(), "jpg" | "jpeg" | "jfif" | "heic" | "heif" | "avif" | "tif" | "tiff")
             && let Ok((img, orig)) = crate::wic::decode_scaled(&path.to_string_lossy(), 2560)
                 && orig.0.max(orig.1) > 2560 {
@@ -228,7 +352,11 @@ fn spawn_image_load(path: PathBuf, wake: Arc<dyn Fn() + Send + Sync>, cancel: so
                     let _ = tx.send(ImgMsg::Preview(ci, orig));
                     wake();
                 }
-        match crate::wic::open_any_with(&path, &cancel) {
+        let lue = match &page {
+            Some(n) => crate::archive::page(&path, n),
+            None => crate::wic::open_any_with(&path, &cancel),
+        };
+        match lue {
             Ok(img) => {
                 let disp = display_copy(&img);
                 let anim = if ext == "gif" { load_gif(&path) } else { Vec::new() };
@@ -284,12 +412,45 @@ struct PdfV {
     sac: crate::editor::SearchAc,
     /// Page dont copier le texte dès qu'il est extrait (fil)
     copy_page: Option<u32>,
+    /// Sommaire : affiché ?, lecture en cours (fil), contenu (niveau, titre, page)
+    som_open: bool,
+    som_rx: Option<Receiver<Vec<(usize, String, u32)>>>,
+    som: Option<Vec<(usize, String, u32)>>,
+    /// Deux pages côte à côte (la couverture seule), teinte de lecture : suivent les réglages
+    double: bool,
+    teinte: u8,
     /// Vignettes des pages (bande de A), rendues petites par le même fil
     mini: HashMap<u32, TextureHandle>,
 }
 
+impl PdfV {
+    /// Pages affichées ensemble avec la page `i` : seule, ou couverture puis 2-3, 4-5…
+    fn ligne(&self, i: u32) -> (u32, u32) {
+        if !self.double || i == 0 {
+            return (i, i);
+        }
+        let a = (i - 1) / 2 * 2 + 1;
+        (a, (a + 1).min(self.pages.saturating_sub(1)))
+    }
+    /// Va à la page (ou à la double page) suivante ou précédente.
+    fn tourner(&mut self, avant: bool) {
+        let (a, b) = self.ligne(self.page);
+        self.scroll_to = Some(if avant { (b + 1).min(self.pages.saturating_sub(1)) } else { a.saturating_sub(1) });
+    }
+}
+
 struct MedV {
     p: Option<Player>,
+    /// Pistes audio, lues une fois le fichier ouvert (vide : pas encore lues, ou une seule)
+    pistes: Vec<crate::media::Piste>,
+    pistes_lues: bool,
+    /// Pistes de sous-titres intégrées (flux, langue), cherchées dans un fil ; celle affichée, et
+    /// ses répliques en cours de lecture. `st_fichier` : le .srt remplacé, pour pouvoir y revenir.
+    st_pistes: Vec<(u64, String)>,
+    st_rx: Option<Receiver<Vec<(u64, String)>>>,
+    st_choix: Option<u64>,
+    st_lu: Option<(Receiver<crate::subs::Cue>, crate::moments::CancelOnDrop)>,
+    st_fichier: Option<(String, Vec<crate::subs::Cue>)>,
     err: Option<String>,
     peaks: Option<Vec<f32>>,
     peaks_rx: Option<Receiver<Vec<f32>>>,
@@ -341,6 +502,10 @@ enum View {
     /// Document Word en cours de lecture (fil)
     DocxLoading(Receiver<Result<Vec<Block>, String>>),
     Media(Box<MedV>),
+    /// Archive en cours de lecture (fil)
+    Attente(Receiver<Result<Archive, String>>),
+    Zip(Vec<crate::archive::Entree>),
+    Cbz(Box<CbzV>),
     Error(String),
 }
 
@@ -467,6 +632,13 @@ pub struct App {
     /// Fermeture de la fenêtre déjà refusée une fois à cause de modifications non enregistrées
     quit_warned: bool,
     last_disk_check: Instant,
+    /// Corbeille, renommage ou leur annulation en cours (fil), et la dernière action annulable
+    fich: Option<(fichiers::Op, Receiver<Result<PathBuf, String>>)>,
+    annulable: Option<fichiers::Op>,
+    /// Comparaison de deux images ouverte
+    cmp: Option<comparer::Comparer>,
+    /// Fenêtre « Renommer » ouverte
+    renommer: Option<fichiers::Renommer>,
     /// Aperçu rapide en cours (Espace dans l'Explorateur) : Échap le referme
     preview: Option<Preview>,
     /// Palette de commandes Ctrl+K et aide F1 (socle)
@@ -591,6 +763,10 @@ impl App {
             want_exit: false,
             quit_warned: false,
             last_disk_check: Instant::now(),
+            fich: None,
+            annulable: None,
+            renommer: None,
+            cmp: None,
             preview: None,
             palette: { let mut pl = socle::ui::Palette::default(); pl.recent = s.palette_recent.clone(); pl },
             help_open: false,
@@ -750,7 +926,9 @@ impl App {
             View::Image(v) => format!("{}x{} images={}{}", v.dims().0, v.dims().1, v.frames, if v.full { "" } else { " (chargement)" }),
             View::Text(v) => format!("{} lignes", v.text.lines().count()),
             View::Docx(b) => format!("{} blocs", b.len()),
-            View::DocxLoading(_) => "lecture".into(),
+            View::DocxLoading(_) | View::Attente(_) => "lecture".into(),
+            View::Zip(z) => format!("{} entrées", z.len()),
+            View::Cbz(v) => format!("page {}/{} {}x{}", v.page + 1, v.pages.len(), v.img.dims().0, v.img.dims().1),
             View::Pdf(v) => match &v.err {
                 Some(e) => return format!("ERREUR {e}"),
                 None => format!("{} pages, {} rendues", v.pages, v.tex.len()),
@@ -904,6 +1082,7 @@ impl App {
         match crate::subs::load(p) {
             Some(c) => {
                 let n = c.len();
+                (m.st_choix, m.st_lu, m.st_fichier) = (None, None, None);
                 m.subs = Some((p.file_name().unwrap_or_default().to_string_lossy().into_owned(), c));
                 m.subs_on = true;
                 m.sub_offset = 0.0;
@@ -923,36 +1102,16 @@ impl App {
 
     fn load(&mut self, _ctx: &egui::Context, path: PathBuf, autoplay: bool) -> Tab {
         self.remember(&path);
-        let k = kind::of(&path);
+        let mut k = kind::of(&path);
         // Vidéo et PDF chargent le pilote graphique (rendu GPU / Direct2D) : l'aperçu se recycle ensuite
         self.video_used |= k == Kind::Video || k == Kind::Pdf;
         let meta = std::fs::metadata(&path).ok();
         let ps = path.to_string_lossy().to_string();
         let restore = self.s.positions.get(&ps).copied();
-        // décodage d'image annulé si l'onglet est fermé ou remplacé (fichier voisin)
-        let img_cancel = socle::Cancel::new();
         let view = match k {
             // Rien n'est décodé ici : l'onglet apparaît tout de suite, l'image arrive du fil.
-            Kind::Image => View::Image(Box::new(ImgV {
-                orig: (0, 0),
-                img: image::RgbaImage::new(1, 1),
-                tex: None,
-                dirty: false,
-                zoom: None,
-                crop: false,
-                crop_rect: None,
-                undo: Vec::new(),
-                history: Vec::new(),
-                frames: 1,
-                anim: Vec::new(),
-                anim_tex: Vec::new(),
-                anim_t0: Instant::now(),
-                pending: Some(spawn_image_load(path.clone(), self.wake.clone(), img_cancel.clone())),
-                _load: crate::moments::CancelOnDrop(img_cancel),
-                full: false,
-                disp: None,
-                fond_img: None,
-            })),
+            Kind::Image => View::Image(Box::new(ImgV::charger(ImgSrc::Fichier(path.clone()), self.wake.clone()))),
+            Kind::Zip | Kind::Cbz => self.lire_archive(&path, k),
             Kind::Text | Kind::Unknown => {
                 const MAX: usize = 8 << 20;
                 let read = std::fs::File::open(&path).and_then(|f| {
@@ -965,8 +1124,14 @@ impl App {
                         let truncated = b.len() > MAX;
                         b.truncate(MAX);
                         match crate::textdoc::decode(&b, truncated) {
+                            // extension inconnue mais contenu ZIP (.jar, .apk, .epub…) : sa liste
+                            None if crate::archive::est_zip(&b) => {
+                                k = Kind::Zip;
+                                self.lire_archive(&path, k)
+                            }
                             None => View::Error(tr!("Fichier binaire : pas d'aperçu possible.").into()),
                             Some(d) => {
+                                k = Kind::Text; // extension inconnue, mais c'est du texte
                                 let lang = kind::ext(&path);
                                 let mut ed = crate::editor::EditState::default();
                                 // un .md s'ouvre en Lecture (mise en forme) ; Ctrl+E passe en Édition
@@ -980,7 +1145,7 @@ impl App {
                 }
             }
             Kind::Pdf => {
-                let w = pdf::open(&ps, self.wake.clone());
+                let w = pdf::open(&ps, self.wake.clone(), self.s.pdf_teinte);
                 let page = restore.unwrap_or(0.0) as u32;
                 View::Pdf(Box::new(PdfV {
                     w,
@@ -1000,6 +1165,11 @@ impl App {
                     focus_find: false,
                     sac: Default::default(),
                     copy_page: None,
+                    som_open: false,
+                    som_rx: None,
+                    som: None,
+                    double: self.s.pdf_double,
+                    teinte: self.s.pdf_teinte,
                     mini: HashMap::new(),
                 }))
             }
@@ -1046,6 +1216,13 @@ impl App {
                 };
                 View::Media(Box::new(MedV {
                     p,
+                    pistes: Vec::new(),
+                    pistes_lues: false,
+                    st_pistes: Vec::new(),
+                    st_rx: None,
+                    st_choix: None,
+                    st_lu: None,
+                    st_fichier: None,
                     err,
                     peaks: None,
                     peaks_rx,
@@ -1094,6 +1271,17 @@ impl App {
         }
     }
 
+    /// Lit la table d'une archive dans un fil.
+    fn lire_archive(&self, path: &Path, k: Kind) -> View {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (p, wake) = (path.to_path_buf(), self.wake.clone());
+        std::thread::spawn(move || {
+            let _ = tx.send(if k == Kind::Cbz { crate::archive::pages(&p).map(Archive::Cbz) } else { crate::archive::lister(&p).map(Archive::Zip) });
+            wake();
+        });
+        View::Attente(rx)
+    }
+
     fn store_position(&mut self, i: usize) {
         let Some(t) = self.tabs.get(i) else { return };
         let key = t.path.to_string_lossy().to_string();
@@ -1103,6 +1291,7 @@ impl App {
                 if p.duration > 0.0 && x > p.duration - 5.0 { 0.0 } else { x }
             }),
             View::Pdf(p) => Some(p.page as f64),
+            View::Cbz(v) => Some(v.page as f64),
             _ => None,
         };
         if let Some(v) = v {
@@ -1259,6 +1448,7 @@ impl App {
     }
 
     fn tick(&mut self, ctx: &egui::Context) {
+        self.suivi_fichier(ctx);
         self.suivi_markdown(ctx);
         self.modale_de_test();
         // Travail de conversion
@@ -1308,6 +1498,31 @@ impl App {
                             m.moments = Some(v);
                             m.moments_rx = None;
                         }
+                    if let Some(v) = m.st_rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
+                        (m.st_pistes, m.st_rx) = (v, None);
+                    }
+                    if let Some((rx, _)) = &m.st_lu {
+                        use std::sync::mpsc::TryRecvError;
+                        let Some((_, cues)) = &mut m.subs else { continue };
+                        let avant = cues.len();
+                        let fini = loop {
+                            match rx.try_recv() {
+                                Ok(c) => cues.push(c),
+                                Err(e) => break e == TryRecvError::Disconnected,
+                            }
+                        };
+                        if cues.len() > avant || fini {
+                            cues.sort_by(|a, b| a.start.total_cmp(&b.start));
+                            // la recherche de phrase reprend avec les nouvelles répliques
+                            m.sfind_last = "\0".into();
+                            m.sac.reset();
+                        }
+                        if fini {
+                            m.st_lu = None;
+                        } else {
+                            ctx.request_repaint_after(std::time::Duration::from_millis(250));
+                        }
+                    }
                     let Some(p) = m.p.as_mut() else { continue };
                     p.poll();
                     // L2 : points forts d'une vidéo de plus de 20 s (pas dans l'aperçu rapide, qui reste léger)
@@ -1331,6 +1546,22 @@ impl App {
                                 alive
                             });
                         });
+                    }
+                    if p.ready && !m.pistes_lues {
+                        m.pistes_lues = true;
+                        m.pistes = p.pistes(titres_surs(&t.path));
+                        if m.pistes.len() < 2 {
+                            m.pistes.clear();
+                        }
+                        if t.kind == Kind::Video {
+                            let (tx, rx) = std::sync::mpsc::channel();
+                            let (p, wake) = (t.path.clone(), self.wake.clone());
+                            std::thread::spawn(move || {
+                                let _ = tx.send(crate::media::pistes_texte(&p));
+                                wake();
+                            });
+                            m.st_rx = Some(rx);
+                        }
                     }
                     if p.ready {
                         if let Some(r) = m.restore.take() {
@@ -1402,38 +1633,33 @@ impl App {
                     }
                 }
                 View::Image(v) => {
-                    let mut err = None;
-                    let mut fini = false;
-                    if let Some(rx) = &v.pending {
-                        while let Ok(m) = rx.try_recv() {
-                            match m {
-                                ImgMsg::Preview(ci, orig) => {
-                                    v.disp = Some(ci);
-                                    v.orig = orig;
-                                    v.dirty = true;
-                                }
-                                ImgMsg::Full(img, disp, anim) => {
-                                    v.orig = img.dimensions();
-                                    v.img = img;
-                                    v.disp = Some(disp);
-                                    v.frames = anim.len().max(1);
-                                    v.anim = anim;
-                                    v.full = true;
-                                    v.dirty = true;
-                                }
-                                ImgMsg::Fond(i) => {
-                                    v.fond_img = Some(Arc::new(i));
-                                    fini = true;
-                                }
-                                ImgMsg::Err(e) => err = Some(e),
-                            }
-                        }
-                    }
-                    if fini {
-                        v.pending = None;
-                    }
+                    let err = v.recevoir();
                     if let Some(e) = err {
                         t.view = View::Error(tr!("Image illisible : {e}", e = e));
+                    }
+                }
+                View::Attente(rx) => {
+                    let got = rx.try_recv().ok();
+                    if let Some(r) = got {
+                        t.view = match r {
+                            Ok(Archive::Zip(l)) => View::Zip(l),
+                            Ok(Archive::Cbz(pages)) => {
+                                let page = (self.s.positions.get(&*t.path.to_string_lossy()).copied().unwrap_or(0.0) as usize).min(pages.len() - 1);
+                                let img = ImgV::charger(ImgSrc::Page(t.path.clone(), pages[page].clone()), self.wake.clone());
+                                View::Cbz(Box::new(CbzV { pages, page, img, suivante: None }))
+                            }
+                            Err(e) => View::Error(tr!("Archive illisible : {e}", e = e)),
+                        };
+                    }
+                }
+                View::Cbz(v) => {
+                    if let Some(e) = v.img.recevoir() {
+                        self.toasts.error(tr!("page {p} : {e}", p = v.page + 1, e = e));
+                    }
+                    // une fois la page affichée, la suivante est décodée d'avance
+                    let n = v.page + 1;
+                    if v.img.full && n < v.pages.len() && v.suivante.as_ref().is_none_or(|s| s.0 != n) {
+                        v.suivante = Some((n, ImgV::charger(ImgSrc::Page(t.path.clone(), v.pages[n].clone()), self.wake.clone())));
                     }
                 }
                 View::DocxLoading(rx) => {
@@ -1446,6 +1672,35 @@ impl App {
                     }
                 }
                 View::Pdf(v) => {
+                    if v.double != self.s.pdf_double {
+                        v.double = self.s.pdf_double;
+                        v.scroll_to = Some(v.page); // la mise en page change : on reste à la même page
+                    }
+                    if v.teinte != self.s.pdf_teinte {
+                        v.teinte = self.s.pdf_teinte;
+                        v.w.teinte.store(v.teinte, Ordering::Relaxed);
+                        v.tex.clear();
+                        v.mini.clear();
+                        v.pending.clear();
+                    }
+                    if let Some(rx) = &v.som_rx
+                        && let Ok(s) = rx.try_recv() {
+                            v.som_rx = None;
+                            if s.is_empty() {
+                                v.som_open = false;
+                                self.toasts.info(tr!("Ce PDF n'a pas de sommaire."));
+                            }
+                            v.som = Some(s);
+                        }
+                    if v.som_open && v.som.is_none() && v.som_rx.is_none() {
+                        let (tx, rx) = std::sync::mpsc::channel();
+                        let (ps, wake) = (t.path.to_string_lossy().to_string(), self.wake.clone());
+                        std::thread::spawn(move || {
+                            let _ = tx.send(crate::pdf::sommaire(&ps));
+                            wake();
+                        });
+                        v.som_rx = Some(rx);
+                    }
                     if let Some(rx) = &v.texts_rx
                         && let Ok(r) = rx.try_recv() {
                             v.texts_rx = None;
@@ -1482,7 +1737,9 @@ impl App {
                                 v.pages = pages;
                                 v.sizes = sizes;
                             }
-                            pdf::Msg::Page { index, width, img } => {
+                            // rendue avant un changement de teinte : déjà redemandée
+                            pdf::Msg::Page { teinte, .. } if teinte != v.teinte => {}
+                            pdf::Msg::Page { index, width, img, .. } => {
                                 v.pending.remove(&(index, width));
                                 let ci = ColorImage::from_rgba_unmultiplied([img.width() as usize, img.height() as usize], img.as_raw());
                                 let keep = v.tex.get(&index).map(|(w, _)| *w > width).unwrap_or(false);
@@ -1521,7 +1778,7 @@ impl App {
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::F1)) {
             self.help_open = !self.help_open;
         }
-        if self.palette.is_open() || self.help_open {
+        if self.palette.is_open() || self.help_open || self.renommer.is_some() {
             return;
         }
         let typing = ctx.egui_wants_keyboard_input();
@@ -1551,7 +1808,13 @@ impl App {
             }
         }
         if act.contains(&"annuler") && !typing {
-            self.undo_image();
+            self.annuler();
+        }
+        if act.contains(&"montrer") {
+            self.montrer_fichier();
+        }
+        if act.contains(&"chemin") {
+            self.copier_chemin(ctx);
         }
         if pressed(Key::F11) {
             self.want_fullscreen = Some(!self.fullscreen);
@@ -1560,6 +1823,8 @@ impl App {
             let cropping = matches!(self.tabs.get(self.active).map(|t| &t.view), Some(View::Image(v)) if v.crop);
             if self.fullscreen {
                 self.want_fullscreen = Some(false);
+            } else if self.cmp.take().is_some() {
+                // retour à l'image seule
             } else if cropping {
                 if let Some(View::Image(v)) = self.tabs.get_mut(self.active).map(|t| &mut t.view) {
                     v.crop = false;
@@ -1591,6 +1856,35 @@ impl App {
         }
         act.extend(self.touches_appuyees(ctx, false));
         let a = |id: &str| act.contains(&id);
+        if a("supprimer") {
+            self.supprimer_fichier(ctx);
+            return;
+        }
+        if a("comparer") {
+            self.comparer();
+            return;
+        }
+        if self.comparaison() {
+            // zoom et déplacement communs, image de droite au choix
+            if pressed(Key::ArrowRight) {
+                self.comparer_voisine(1);
+            } else if pressed(Key::ArrowLeft) {
+                self.comparer_voisine(-1);
+            } else if pressed(Key::Plus) || pressed(Key::Equals) {
+                self.comparer_zoom(Some(1.25));
+            } else if pressed(Key::Minus) {
+                self.comparer_zoom(Some(0.8));
+            } else if pressed(Key::Num0) {
+                self.comparer_zoom(None);
+            }
+            if !pressed(Key::PageDown) && !pressed(Key::PageUp) && !a("renommer") && !a("plein") {
+                return;
+            }
+        }
+        if a("renommer") {
+            self.ouvrir_renommer();
+            return;
+        }
         if a("plein") {
             self.want_fullscreen = Some(!self.fullscreen);
         }
@@ -1612,6 +1906,7 @@ impl App {
             self.neighbour(ctx, -1);
         }
         let (mut no_subs, mut export) = (false, false);
+        let mut bascule = a("soustitres");
         let Some(t) = self.tabs.get_mut(self.active) else { return };
         let kind = t.kind;
         match &mut t.view {
@@ -1622,15 +1917,15 @@ impl App {
                         m.sfind_open = true;
                         m.sfind_focus = true;
                         m.sac.reset();
-                    } else {
+                    } else if m.st_pistes.is_empty() {
                         no_subs = true;
+                    } else {
+                        (m.sfind_open, m.sfind_focus) = (true, true);
+                        bascule = true;
                     }
                 }
                 let moments: Vec<f64> = m.moments.iter().flatten().map(|x| x.t).collect();
                 if m.subs.is_some() {
-                    if a("soustitres") {
-                        m.subs_on = !m.subs_on;
-                    }
                     if a("stmoins") {
                         m.sub_offset -= 0.1;
                     }
@@ -1707,6 +2002,9 @@ impl App {
                 if kind == Kind::Video && a("capture") {
                     self.capture();
                 }
+                if bascule {
+                    self.basculer_sous_titres();
+                }
                 if no_subs {
                     self.say(tr!("Pas de sous-titres : glissez un fichier .srt ou .vtt sur la vidéo pour y chercher une phrase."), true);
                 }
@@ -1714,16 +2012,31 @@ impl App {
                     self.export_moment();
                 }
             }
+            View::Cbz(v) => {
+                let n = if pressed(Key::ArrowRight) {
+                    v.page + 1
+                } else if pressed(Key::ArrowLeft) {
+                    v.page.saturating_sub(1)
+                } else if pressed(Key::Home) {
+                    0
+                } else if pressed(Key::End) {
+                    usize::MAX
+                } else {
+                    v.page
+                };
+                v.aller(&t.path, n, &self.wake);
+                zoom_clavier(&mut v.img, &pressed);
+            }
             View::Pdf(v) => {
                 if ctrl && pressed(Key::F) {
                     v.find_open = true;
                     v.focus_find = true;
                 }
                 if pressed(Key::ArrowRight) || pressed(Key::ArrowDown) && ctrl {
-                    v.scroll_to = Some((v.page + 1).min(v.pages.saturating_sub(1)));
+                    v.tourner(true);
                 }
                 if pressed(Key::ArrowLeft) {
-                    v.scroll_to = Some(v.page.saturating_sub(1));
+                    v.tourner(false);
                 }
                 if pressed(Key::Plus) || pressed(Key::Equals) {
                     v.zoom = (v.zoom * 1.2).min(4.0);
@@ -1733,18 +2046,7 @@ impl App {
                 }
             }
             View::Image(v) => {
-                if pressed(Key::Plus) || pressed(Key::Equals) {
-                    v.zoom = Some(v.zoom.unwrap_or(1.0) * 1.25);
-                }
-                if pressed(Key::Minus) {
-                    v.zoom = Some(v.zoom.unwrap_or(1.0) / 1.25);
-                }
-                if pressed(Key::Num0) {
-                    v.zoom = None;
-                }
-                if pressed(Key::Num1) {
-                    v.zoom = Some(1.0);
-                }
+                zoom_clavier(v, &pressed);
                 if a("pivoterd") || a("pivoterg") {
                     self.edit_image(if a("pivoterg") { "Pivoter à gauche" } else { "Pivoter à droite" });
                 }
@@ -1905,6 +2207,63 @@ impl App {
                 self.say(if clip { tr!("Image capturée et copiée : {f}", f = out.file_name().unwrap_or_default().to_string_lossy()) } else { tr!("Image capturée : {f}", f = out.file_name().unwrap_or_default().to_string_lossy()) }, false);
             }
             Err(e) => self.say(e.to_string(), true),
+        }
+    }
+
+    /// Affiche une piste de sous-titres intégrée ; `None` : celle de la langue de l'interface, sinon
+    /// la première. Ses répliques arrivent d'un fil, au fur et à mesure.
+    pub(crate) fn choisir_sous_titres(&mut self, flux: Option<u64>) {
+        let wake = self.wake.clone();
+        let Some(t) = self.tabs.get_mut(self.active) else { return };
+        let View::Media(m) = &mut t.view else { return };
+        let langue = if socle::i18n::current() == "fr" { "Français" } else { "English" };
+        let choix = match flux {
+            Some(f) => m.st_pistes.iter().find(|x| x.0 == f),
+            None => m.st_pistes.iter().find(|x| x.1.starts_with(langue)).or(m.st_pistes.first()),
+        };
+        let Some((flux, nom)) = choix.cloned() else { return };
+        m.subs_on = true;
+        if m.st_choix == Some(flux) {
+            return;
+        }
+        if m.st_choix.is_none() {
+            m.st_fichier = m.subs.take();
+        }
+        (m.subs, m.st_choix, m.sub_offset) = (Some((nom, Vec::new())), Some(flux), 0.0);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let cancel = socle::Cancel::new();
+        let (p, c) = (t.path.clone(), cancel.clone());
+        std::thread::spawn(move || {
+            crate::mkv::lire(&p, flux, &c, &mut |x| tx.send(x).is_ok());
+            drop(tx);
+            wake();
+        });
+        m.st_lu = Some((rx, crate::moments::CancelOnDrop(cancel)));
+    }
+
+    /// V : montre ou cache les sous-titres ; prend une piste intégrée s'il n'y en a pas encore.
+    pub(crate) fn basculer_sous_titres(&mut self) {
+        if let Some(View::Media(m)) = self.tabs.get_mut(self.active).map(|t| &mut t.view) {
+            if m.subs.is_some() {
+                m.subs_on = !m.subs_on;
+            } else {
+                self.choisir_sous_titres(None);
+            }
+        }
+    }
+
+    /// Choisit la piste audio (numéro dans la liste affichée).
+    pub(crate) fn choisir_piste(&mut self, i: usize) {
+        let Some(t) = self.tabs.get_mut(self.active) else { return };
+        let titres = titres_surs(&t.path);
+        let View::Media(m) = &mut t.view else { return };
+        let (Some(p), Some(x)) = (m.p.as_mut(), m.pistes.get(i).cloned()) else { return };
+        match p.choisir_piste(x.flux) {
+            Ok(()) => {
+                m.pistes = p.pistes(titres);
+                self.say(tr!("Piste audio : {p}", p = x.nom), false);
+            }
+            Err(e) => self.say(tr!("Cette piste audio ne peut pas être lue : {e}", e = e.message()), true),
         }
     }
 
@@ -2104,6 +2463,27 @@ impl App {
             }
             Err(e) => self.say(tr!("Échec de l'enregistrement : {e}", e = e), true),
         }
+    }
+}
+
+/// Titres des pistes audio fiables ? (voir `Player::pistes`)
+fn titres_surs(p: &Path) -> bool {
+    !matches!(kind::ext(p).as_str(), "mp4" | "m4v" | "mov" | "m4a")
+}
+
+/// + − 0 1 : zoom d'une image (0 ajusté, 1 = 100 %).
+fn zoom_clavier(v: &mut ImgV, pressed: &dyn Fn(Key) -> bool) {
+    if pressed(Key::Plus) || pressed(Key::Equals) {
+        v.zoom = Some(v.zoom.unwrap_or(1.0) * 1.25);
+    }
+    if pressed(Key::Minus) {
+        v.zoom = Some(v.zoom.unwrap_or(1.0) / 1.25);
+    }
+    if pressed(Key::Num0) {
+        v.zoom = None;
+    }
+    if pressed(Key::Num1) {
+        v.zoom = Some(1.0);
     }
 }
 

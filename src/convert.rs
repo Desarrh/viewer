@@ -125,7 +125,7 @@ fn decoders(k: Kind) -> &'static [Hub] {
         Kind::Video => &[Hub::Stream, Hub::Frames, Hub::Pcm, Hub::Raster],
         Kind::Docx => &[Hub::Doc],
         Kind::Text => &[Hub::Text],
-        Kind::Unknown => &[],
+        Kind::Zip | Kind::Cbz | Kind::Unknown => &[],
     }
 }
 

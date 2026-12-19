@@ -37,13 +37,16 @@ Requirements: Windows 10 or 11, x64.
 
 | Type | View | Edit | Convert to |
 |---|---|---|---|
-| **Images** png, jpg/jpeg, webp, gif (animated), bmp, ico, tif/tiff, tga, qoi, hdr, dds, **psd, svg, exr** — plus **HEIC/HEIF, AVIF, JPEG XR, JPEG XL, camera RAW** (dng, cr2, cr3, nef, arw…) through Windows' own decoders | zoom (Ctrl + wheel, + / −, 0, 1), transparency checkerboard, animated GIF playback | rotate, mirror, crop (rule of thirds), resize, undo | **PDF** (A4 page per image, 1 cm margins, auto orientation; several images can be merged into one PDF; optional *scanned document* look that removes shadows and whitens the paper — handy for official papers photographed with a phone), PNG, JPG (quality), WEBP (lossy or lossless), BMP, TIFF, ICO, GIF |
-| **PDF** | continuous pages, zoom, remembers the page, **text search (Ctrl+F)** with jump to page and excerpt, copy a page's text | — | PNG / JPG / WEBP (one image per page, ~200 dpi), **TXT**, HTML |
+| **Images** png, jpg/jpeg, webp, gif (animated), bmp, ico, tif/tiff, tga, qoi, hdr, dds, **psd, svg, exr** — plus **HEIC/HEIF, AVIF, JPEG XR, JPEG XL, camera RAW** (dng, cr2, cr3, nef, arw…) through Windows' own decoders | zoom (Ctrl + wheel, + / −, 0, 1), **side-by-side comparison** of two images with linked zoom and pan (M), transparency checkerboard, animated GIF playback | rotate, mirror, crop (rule of thirds), resize, undo | **PDF** (A4 page per image, 1 cm margins, auto orientation; several images can be merged into one PDF; optional *scanned document* look that removes shadows and whitens the paper — handy for official papers photographed with a phone), PNG, JPG (quality), WEBP (lossy or lossless), BMP, TIFF, ICO, GIF |
+| **PDF** | continuous pages, zoom, remembers the page, **clickable table of contents**, **two pages side by side**, light / sepia / dark reading, **text search (Ctrl+F)** with jump to page and excerpt, copy a page's text | — | PNG / JPG / WEBP (one image per page, ~200 dpi), **TXT**, HTML |
 | **Word** .docx | headings, bold/italic, lists, tables, **embedded images** | — | PDF (**built-in PDF writer, no Microsoft Word needed**, images included; if Word happens to be installed it is used for a pixel-perfect layout), TXT, Markdown, HTML (images embedded) |
 | **Markdown** .md | formatted page: headings, bold / italic / strikethrough, lists and task lists, quotes, inline code and code blocks (highlighted), tables, links (opened in your browser only when you click), local images (remote images are never loaded on their own); stays smooth on multi-MB files | **Read / Edit** switch (Ctrl+E), live preview beside the editor when the window is wide, Ctrl+S, warning on close with unsaved changes, atomic write, original encoding / BOM / line endings kept, warning if the file changed on disk meanwhile | PDF, HTML, TXT |
 | **Text & code** (txt, json, toml, yaml, xml, css, js, ts, rs, py, c/cpp, cs, java, go, sh, ps1, sql, lua, gd, srt…) | syntax highlighting, line numbers (correct even with word wrap), current line | full editing, **find / replace** (Ctrl+F / Ctrl+H, match case, replace all), **go to line** (Ctrl+G), Ctrl+S saves the file (previous version kept as a backup) | PDF, HTML, TXT |
+| **Comics** .cbz | pages one by one (← →), next page decoded in advance, remembers the page | — | — |
+| **Archives** .zip (and any file that is a ZIP inside) | list of the files with sizes and dates, nothing is extracted | — | — |
+| **Any other extension** | opened as text when it is text | yes | PDF, HTML, TXT |
 | **Audio** mp3, wav, m4a/aac, flac, wma, ogg | waveform, speed 0.25×–2×, loop | trim (MP3 is cut **without re-encoding**) | MP3 (128/192/320 kbit/s), WAV |
-| **Video** mp4, mov, m4v, mkv, avi, wmv, webm (with the matching codecs) | thumbnail timeline, frame by frame, speed 0.25×–2×, frame capture (PNG + clipboard), **subtitles** (.srt / .vtt next to the video or dropped on it, adjustable offset) | trim with handles: **fast** (no re-encoding, keyframe-aligned) or **frame-accurate** (re-encoded H.264) | MP4 (resize / quality), optimised GIF, MP3, WAV, PNG |
+| **Video** mp4, mov, m4v, mkv, avi, wmv, webm (with the matching codecs) | thumbnail timeline, frame by frame, speed 0.25×–2×, frame capture (PNG + clipboard), **subtitles** (.srt / .vtt next to the video or dropped on it, or built into an MKV; adjustable offset), choice of the **audio track** | trim with handles: **fast** (no re-encoding, keyframe-aligned) or **frame-accurate** (re-encoded H.264) | MP4 (resize / quality), optimised GIF, MP3, WAV, PNG |
 
 Conversions follow a **hub graph** (inspired by ConvertX / VERT): every input decodes to a hub (raster image, PCM audio, frame sequence, document, text) and every output encodes from a hub, so available targets are derived automatically and adding a format means adding one decoder or one encoder (`src/convert.rs`).
 
@@ -83,6 +86,8 @@ Results are saved next to the original (never overwritten) and can be **dragged*
 | PDF: ← → · + − | previous / next page · zoom |
 | Image: ← → · + − 0 1 | neighbour file · zoom (0 fit, 1 = 100 %) |
 | Ctrl+S · Ctrl+Shift+S | text/code: save the file · save a copy — images: save a copy · replace the original |
+| Delete · F2 · Ctrl+Shift+E · Ctrl+Shift+C | move the file to the Recycle Bin and show the next one · rename · show in Files (or Windows Explorer) · copy the path — Ctrl+Z undoes a deletion or a renaming |
+| M | compare two images (← → change the right one) |
 | R / Shift+R · Ctrl+Z · Enter | rotate image · undo · apply the crop |
 
 ## Performance
@@ -166,7 +171,8 @@ Viewer opens by default everything listed above, **except web pages (`.html`, `.
 - DOCX → PDF without Microsoft Word: simple layout (standard fonts; images are included).
 - HEIC needs the *HEIF Image Extensions* and *HEVC Video Extensions*, AVIF the *AV1 Video Extension*, camera RAW the *Raw Image Extension* (all from the Microsoft Store); HEVC / AV1 video likewise.
 - PDF text search works on PDFs that contain text (not on scanned images); results jump to the page rather than highlighting the word.
-- Subtitles: external .srt / .vtt only (subtitle tracks embedded in MKV/MP4 are not shown).
+- Built-in subtitles: text tracks of MKV files only (not MP4, nor picture subtitles such as PGS and VobSub).
+- The audio track you choose applies to playback; conversions and *Extract* still use the first one.
 
 ## License
 

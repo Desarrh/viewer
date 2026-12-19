@@ -14,6 +14,10 @@ pub enum Kind {
     Text,
     Audio,
     Video,
+    /// Archive ZIP : liste du contenu
+    Zip,
+    /// Bande dessinée : pages (images) dans un ZIP
+    Cbz,
     Unknown,
 }
 
@@ -29,9 +33,9 @@ pub const TEXT: &[&str] = &[
 ];
 pub const ALL_EXTS: &[&str] = &[
     "png", "jpg", "jpeg", "webp", "gif", "bmp", "ico", "tif", "tiff", "heic", "heif", "avif", "mp3", "wav", "m4a", "aac", "flac", "wma", "mp4", "mov", "m4v", "mkv",
-    "avi", "wmv", "pdf", "docx", "txt", "md", "log", "csv", "json", "toml", "yaml", "yml", "ini", "xml", "rs", "py", "js", "ts", "css",
+    "avi", "wmv", "pdf", "docx", "cbz", "txt", "md", "log", "csv", "json", "toml", "yaml", "yml", "ini", "xml", "rs", "py", "js", "ts", "css",
 ];
-pub const DIALOG_PATTERN: &str = "*.heic;*.heif;*.avif;*.dng;*.cr2;*.nef;*.arw;*.srt;*.vtt;*.png;*.jpg;*.jpeg;*.webp;*.gif;*.bmp;*.ico;*.tif;*.tiff;*.mp3;*.wav;*.m4a;*.aac;*.flac;*.wma;*.mp4;*.mov;*.m4v;*.mkv;*.avi;*.wmv;*.pdf;*.docx;*.txt;*.md;*.log;*.csv;*.json;*.toml;*.yaml;*.yml;*.ini;*.xml;*.css;*.js;*.ts;*.rs;*.py;*.c;*.cpp;*.h;*.cs;*.java;*.go;*.sh;*.ps1;*.bat;*.sql;*.lua;*.gd";
+pub const DIALOG_PATTERN: &str = "*.heic;*.heif;*.avif;*.dng;*.cr2;*.nef;*.arw;*.srt;*.vtt;*.png;*.jpg;*.jpeg;*.webp;*.gif;*.bmp;*.ico;*.tif;*.tiff;*.mp3;*.wav;*.m4a;*.aac;*.flac;*.wma;*.mp4;*.mov;*.m4v;*.mkv;*.avi;*.wmv;*.pdf;*.docx;*.cbz;*.zip;*.txt;*.md;*.log;*.csv;*.json;*.toml;*.yaml;*.yml;*.ini;*.xml;*.css;*.js;*.ts;*.rs;*.py;*.c;*.cpp;*.h;*.cs;*.java;*.go;*.sh;*.ps1;*.bat;*.sql;*.lua;*.gd";
 
 /// Formats d'image lisibles : la liste du lecteur plus celle du socle (PSD, EXR, SVG, JXL, TGA, QOI, HDR…).
 fn is_image(e: &str) -> bool {
@@ -80,6 +84,10 @@ pub fn of(p: &Path) -> Kind {
         Kind::Audio
     } else if VIDEO.contains(&e) {
         Kind::Video
+    } else if e == "zip" {
+        Kind::Zip
+    } else if e == "cbz" {
+        Kind::Cbz
     } else if TEXT.contains(&e) || e.is_empty() {
         Kind::Text
     } else {
@@ -98,12 +106,13 @@ pub const NAVIGATEUR: &[&str] = &["html", "htm"];
 
 /// Fichier que Viewer ouvre par défaut.
 pub fn par_defaut(p: &Path) -> bool {
-    supported(p) && !NAVIGATEUR.contains(&ext(p).as_str())
+    // un ZIP reste à l'explorateur de fichiers : lu seulement si on le donne explicitement
+    supported(p) && !NAVIGATEUR.contains(&ext(p).as_str()) && of(p) != Kind::Zip
 }
 
 /// Toutes les extensions que Viewer ouvre par défaut, triées.
 pub fn lues() -> Vec<String> {
-    let mut v: Vec<String> = [IMAGE, AUDIO, VIDEO, TEXT, &["pdf", "docx"]].iter().flat_map(|l| l.iter().map(|e| e.to_string())).collect();
+    let mut v: Vec<String> = [IMAGE, AUDIO, VIDEO, TEXT, &["pdf", "docx", "cbz"]].iter().flat_map(|l| l.iter().map(|e| e.to_string())).collect();
     v.extend(socle::images::extensions().into_iter().map(|e| e.to_string()));
     v.retain(|e| !NAVIGATEUR.contains(&e.as_str()));
     v.sort();
@@ -159,6 +168,8 @@ pub fn label(k: Kind) -> &'static str {
         Kind::Text => tr!("Texte"),
         Kind::Audio => "Audio",
         Kind::Video => tr!("Vidéo"),
+        Kind::Zip => tr!("Archive"),
+        Kind::Cbz => "CBZ",
         Kind::Unknown => tr!("Fichier"),
     }
 }
@@ -200,7 +211,7 @@ pub fn neighbours(p: &Path) -> Vec<std::path::PathBuf> {
 /// Clé du tri « naturel » (img2 avant img10), le même que dans Files : les nombres sont comparés
 /// par leur valeur (longueur sans les zéros de tête, puis chiffres), le reste en minuscules.
 /// Le nom complet départage « img2 » et « img02 ».
-fn cle_naturelle(nom: &str) -> (Vec<(u32, String)>, String) {
+pub fn cle_naturelle(nom: &str) -> (Vec<(u32, String)>, String) {
     let bas = nom.to_lowercase();
     let mut v = Vec::new();
     let mut it = bas.chars().peekable();

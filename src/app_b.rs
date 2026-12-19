@@ -85,6 +85,8 @@ fn icone_de(k: Kind) -> Icon {
         Kind::Pdf => Icon::Pdf,
         Kind::Audio => Icon::Audio,
         Kind::Video => Icon::Video,
+        Kind::Zip => Icon::Archive,
+        Kind::Cbz => Icon::Image,
         Kind::Docx | Kind::Text | Kind::Unknown => Icon::TextFile,
     }
 }
@@ -269,6 +271,13 @@ impl App {
             }
             View::Pdf(v) => super::ui::pdf_pages(ui, ap, v, p, false),
             View::Docx(b) => super::ui::docx_page(ui, ap, b, p),
+            View::Cbz(v) => {
+                super::ui::image_canvas(ui, ap, &mut v.img, p, None, false);
+            }
+            View::Zip(z) => super::ui::liste_zip(ui, ap.shrink(8.0), z, p),
+            View::Attente(_) => {
+                texte(ui, ap.center(), Align2::CENTER_CENTER, tr!("Ouverture de l'archive…"), f(15.0), p.muted);
+            }
             View::DocxLoading(_) => {
                 texte(ui, ap.center(), Align2::CENTER_CENTER, tr!("Ouverture du document…"), f(15.0), p.muted);
             }
@@ -361,7 +370,7 @@ impl App {
                         acts.push(Act::Capture);
                     }
                     if out(ui, &mut ty, "st", Icon::Subs, m.subs.is_some() && m.subs_on, tr!("Sous-titres (V)"), 0.0).clicked() {
-                        m.subs_on = !m.subs_on;
+                        acts.push(Act::BasculerSubs);
                     }
                     if out(ui, &mut ty, "stch", Icon::Open, false, tr!("Charger des sous-titres…"), 0.0).clicked() {
                         acts.push(Act::LoadSubs);
@@ -402,7 +411,7 @@ impl App {
                     v.ed.open_find();
                 }
             }
-            View::Docx(_) | View::DocxLoading(_) | View::Error(_) => {}
+            View::Docx(_) | View::DocxLoading(_) | View::Zip(_) | View::Cbz(_) | View::Attente(_) | View::Error(_) => {}
         }
         let r = Rect::from_min_size(pos2(tx, ap.bottom() - 34.0), vec2(34.0, 34.0));
         if r.top() > ty && btn(ui, "regarder", r, Genre::Icone, false, false, "", Some(Icon::Eye), tr!("Regarder (T ou Échap)"), p).clicked() {
@@ -469,7 +478,7 @@ impl App {
         }
         // chemin : copier, montrer dans l'Explorateur
         let yi = y - 21.0 * lignes.len() as f32;
-        if btn(ui, "chemin", Rect::from_min_size(pos2(cx1 - 26.0, yi), vec2(26.0, 26.0)), Genre::Icone, false, false, "", Some(Icon::Folder), tr!("Afficher dans l'Explorateur"), p).clicked() {
+        if btn(ui, "chemin", Rect::from_min_size(pos2(cx1 - 26.0, yi), vec2(26.0, 26.0)), Genre::Icone, false, false, "", Some(Icon::Folder), info_montrer(), p).clicked() {
             acts.push(Act::Explorer(path.clone()));
         }
         if btn(ui, "copier-chemin", Rect::from_min_size(pos2(cx1 - 58.0, yi), vec2(26.0, 26.0)), Genre::Icone, false, false, "", Some(Icon::Link), tr!("Copier le chemin"), p).clicked() {
@@ -789,7 +798,7 @@ impl App {
                 } else if resp.clicked() && o.is_file() && kind::supported(&o) {
                     acts.push(Act::OpenPath(o.clone()));
                 }
-                if btn(ui, "montrer", Rect::from_min_size(pos2(rr.right() + 4.0, rr.center().y - 15.0), vec2(30.0, 30.0)), Genre::Icone, false, false, "", Some(Icon::Folder), tr!("Afficher dans l'Explorateur"), p).clicked() {
+                if btn(ui, "montrer", Rect::from_min_size(pos2(rr.right() + 4.0, rr.center().y - 15.0), vec2(30.0, 30.0)), Genre::Icone, false, false, "", Some(Icon::Folder), info_montrer(), p).clicked() {
                     acts.push(Act::Explorer(o));
                 }
             }
