@@ -42,7 +42,7 @@ Objectif : petit exe, démarrage instantané, peu de RAM. Règle : **ce que Wind
 4. **GIF de qualité.** `gifski` donnerait le meilleur rendu mais il est sous licence AGPL. On prend `color_quant` (MIT), un peu moins joli.
 5. **Lecture audio et vidéo synchronisées** : `IMFMediaEngine` gère la synchro, mais son mode « frame server » demande un peu de COM. C'est la partie la plus technique du proto.
 
-## Prototype proposé (dans `C:\Dev\lecteur-universel`)
+## Prototype proposé
 
 Périmètre : ouvre **image, PDF, MP3/WAV, MP4**, plus le texte. Fenêtre au design A2 (thèmes crème et bleu nuit), avec :
 - les onglets ;

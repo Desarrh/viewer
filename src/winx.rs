@@ -129,11 +129,11 @@ pub fn renommer_inscriptions() {
 mod tests {
     #[test]
     fn commande_ancien_exe() {
-        let exe = std::path::Path::new(r"C:\Dev\lecteur-universel\dist\Viewer.exe");
-        assert!(super::commande_a_renommer(r#""C:\Dev\lecteur-universel\dist\lecteur-universel.exe" "%1""#, exe));
-        assert!(!super::commande_a_renommer(r#""C:\Dev\lecteur-universel\dist\Viewer.exe" "%1""#, exe));
+        let exe = std::path::Path::new(r"D:\Applis\lecteur-universel\dist\Viewer.exe");
+        assert!(super::commande_a_renommer(r#""D:\Applis\lecteur-universel\dist\lecteur-universel.exe" "%1""#, exe));
+        assert!(!super::commande_a_renommer(r#""D:\Applis\lecteur-universel\dist\Viewer.exe" "%1""#, exe));
         assert!(!super::commande_a_renommer(r#""D:\Autre\lecteur-universel.exe" "%1""#, exe));
-        assert!(!super::commande_a_renommer(r#""C:\Dev\lecteur-universel\dist\autre.exe" "%1""#, exe));
+        assert!(!super::commande_a_renommer(r#""D:\Applis\lecteur-universel\dist\autre.exe" "%1""#, exe));
     }
 
     /// Renommage : profil factice aux anciens noms (réglages, points forts, cache des fonds)

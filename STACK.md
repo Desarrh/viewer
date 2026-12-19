@@ -4,7 +4,7 @@
 
 **Vocabulaire**
 - **Socle** : la crate Rust commune aux applis egui de l'auteur (dépôt public `Desarrh/socle`). Elle fournit le thème, les icônes vectorielles, les composants (palette Ctrl+K, autocomplétion, toasts), le décodage d'images, l'instance unique, la mise à jour, les réglages, le journal de plantage et le mode test. C'est une bibliothèque compilée dans l'exe, pas une dépendance à l'exécution.
-- **Explorateur** : l'explorateur de fichiers maison (`C:\Dev\explorateur`), qui ouvre le lecteur. **Tube** : le client YouTube maison (`C:\Dev\tube`), qui partage du code vidéo avec le lecteur. **Vigie** (gestionnaire de tâches) et **Launcher** (lanceur de jeux) sont les autres applis de la famille.
+- **Explorateur** : l'explorateur de fichiers maison (`..\explorateur`), qui ouvre le lecteur. **Tube** : le client YouTube maison (`..\tube`), qui partage du code vidéo avec le lecteur. **Vigie** (gestionnaire de tâches) et **Launcher** (lanceur de jeux) sont les autres applis de la famille.
 - **Tube nommé** : le canal Windows (*named pipe*) de l'instance unique, à ne pas confondre avec l'app Tube.
 - **L1** : chercher une phrase dans une vidéo (dans ses sous-titres). **L2** : points forts automatiques des enregistrements de jeu.
 - **Règle n°0** : pendant les tests, ne jamais déranger l'utilisateur (fenêtre invisible et sans focus, aucune entrée simulée, pas de son, réglages intacts).
@@ -99,7 +99,7 @@ Conversions : chaque format d'entrée est ramené à un **pivot**, d'où partent
 
 ## 4. Direction artistique
 
-Habillage du socle (`socle::theme::Habillage`, identité `LECTEUR`) ; maquettes de référence : `C:\Dev\maquettes\lecteur3\` (code egui : `socle/examples/maquettes_lecteur3.rs`, dont les nombres sont repris, pour 1280 × 800 points).
+Habillage du socle (`socle::theme::Habillage`, identité `LECTEUR`) ; maquettes de référence : `..\maquettes\lecteur3\` (code egui : `socle/examples/maquettes_lecteur3.rs`, dont les nombres sont repris, pour 1280 × 800 points).
 
 - **A « Onde » (regarder, par défaut)** : aucun panneau, le contenu domine et repose sur l'image nette (fond d'écran Windows par défaut, voile 0,32), verre invisible : les boutons n'ont pas de fond (trait au survol) ; le texte n'a plus de contour (retiré avec le socle 0.3.2). En haut : dossier (gras 13), **titre d'affiche** (Segoe UI Black 66, nom sans extension, réduit puis tronqué s'il est trop long), données techniques (Consolas 13) ; en haut à droite : Table, Ouvrir, Commandes, Plein écran (+ Fermer en aperçu) ; à droite la **liste du dossier** (numéro, nom, taille), en bas le **compteur d'affiche** (84 à 120) et les commandes. Onglets (s'il y en a plusieurs) en une ligne de texte tout en haut.
   - **Son** : la forme d'onde traverse la fenêtre sur l'horizon de l'image (barres de 2,5 tous les 4 points, reflet en dessous), extrait entre crochets (temps, durée), tête de lecture, règle des temps.

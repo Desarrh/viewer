@@ -130,6 +130,13 @@ mod tests {
     }
 
     #[test]
+    fn tri_naturel() {
+        let mut v = ["img10.jpg", "IMG2.jpg", "img1.jpg", "img02.jpg", "img.jpg", "a 100.png", "a 99.png", "Été.png", "img10b.jpg", "img2 (2).jpg", "20251103_99999999999999999999.jpg", "9.jpg"];
+        v.sort_by_cached_key(|n| cle_naturelle(n));
+        assert_eq!(v, ["9.jpg", "20251103_99999999999999999999.jpg", "a 99.png", "a 100.png", "img.jpg", "img1.jpg", "img2 (2).jpg", "img02.jpg", "IMG2.jpg", "img10.jpg", "img10b.jpg", "Été.png"]);
+    }
+
+    #[test]
     fn voisins_sans_pages_web() {
         let d = std::env::temp_dir().join(format!("viewer-voisins-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
@@ -186,8 +193,31 @@ pub fn neighbours(p: &Path) -> Vec<std::path::PathBuf> {
     let mut v: Vec<_> = std::fs::read_dir(dir)
         .map(|rd| rd.flatten().map(|e| e.path()).filter(|q| q.is_file() && par_defaut(q)).collect())
         .unwrap_or_default();
-    v.sort_by_cached_key(|q| q.file_name().map(|n| n.to_string_lossy().to_lowercase()));
+    v.sort_by_cached_key(|q| cle_naturelle(&q.file_name().unwrap_or_default().to_string_lossy()));
     v
+}
+
+/// Clé du tri « naturel » (img2 avant img10), le même que dans Files : les nombres sont comparés
+/// par leur valeur (longueur sans les zéros de tête, puis chiffres), le reste en minuscules.
+/// Le nom complet départage « img2 » et « img02 ».
+fn cle_naturelle(nom: &str) -> (Vec<(u32, String)>, String) {
+    let bas = nom.to_lowercase();
+    let mut v = Vec::new();
+    let mut it = bas.chars().peekable();
+    while let Some(c) = it.next() {
+        if !c.is_ascii_digit() {
+            v.push((c as u32, String::new()));
+            continue;
+        }
+        let mut n = String::from(c);
+        while let Some(d) = it.next_if(|d| d.is_ascii_digit()) {
+            n.push(d);
+        }
+        let n = n.trim_start_matches('0');
+        // rang du chiffre « 0 », puis longueur et valeur
+        v.push(('0' as u32, format!("{:08}{n}", n.len())));
+    }
+    (v, bas)
 }
 
 /// « nom.ext » → « nom (2).ext » si déjà pris.

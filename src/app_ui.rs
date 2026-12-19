@@ -831,11 +831,15 @@ impl App {
     /// Rend la palette à donner à l'éditeur (ses barres et sa page ne repeignent pas le fond).
     pub(super) fn panneau_texte(hab: &socle::theme::Habillage, ui: &Ui, zone: Rect) -> (Palette, Color32) {
         let mut base = hab.palette_base();
+        // accent du thème (choisi, reçu, ou tiré de l'image), pas celui d'origine de Viewer
+        let t = hab.palette();
+        (base.accent, base.on_accent, base.sel_bg) = (t.accent, t.on_accent, t.sel_bg);
         let (a, b) = (base.code, base.surface);
         let fond = if socle::theme::couleur::luminance(a) < socle::theme::couleur::luminance(b) { a } else { b };
         if hab.avec_image() {
             hab.marquer(ui.ctx(), zone, hab.arrondi() as f32);
             (base.code, base.surface) = (Color32::TRANSPARENT, Color32::TRANSPARENT);
+            (base.soft, base.hover_bg, base.border) = (t.soft, t.hover_bg, t.border);
         } else {
             ui.painter().rect(zone, cr(hab.arrondi() as f32), base.code, Stroke::new(1.0, base.border), egui::StrokeKind::Inside);
         }

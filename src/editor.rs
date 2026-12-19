@@ -219,6 +219,7 @@ pub fn show(ui: &mut Ui, text: &mut String, lang: &str, wrap: &mut bool, st: &mu
         st.preview = !st.preview;
     }
     if is_md {
+        st.md.fond = st.fond;
         st.md.check_len(text.len());
     }
     if is_md && st.preview {
@@ -485,7 +486,9 @@ fn mode_md(ui: &mut Ui, st: &mut EditState, p: &Palette, read_only: bool) {
         i = 0;
     }
     let items = [(Some(Icon::Eye), tr!("Lire")), (Some(Icon::Edit), tr!("Éditer"))];
-    if socle::ui::segmented(ui, p, &mut i, if read_only { &items[..1] } else { &items[..] }) {
+    // choix actif à la couleur d'accent du thème (le socle a un bleu fixe en thème sombre)
+    let pc = Palette { dark: false, surface: p.accent.gamma_multiply(0.45), ..*p };
+    if socle::ui::segmented(ui, &pc, &mut i, if read_only { &items[..1] } else { &items[..] }) {
         st.preview = i == 0;
     }
     ui.label(RichText::new(tr!("Ctrl+E")).size(11.5).color(p.muted));

@@ -264,6 +264,8 @@ pub struct MdView {
     textures: HashMap<PathBuf, Option<TextureHandle>>,
     /// Dossier du fichier : les images et les liens relatifs partent de là
     pub base: Option<PathBuf>,
+    /// Couleur (opaque) du panneau de verre sous la page
+    pub fond: Color32,
     /// Lien cliqué à traiter par l'application
     pub link: Option<String>,
 }
@@ -304,9 +306,13 @@ struct Ctx<'a> {
     p: &'a Palette,
     ink: Color32,
     code_bg: Color32,
+    /// couleur opaque sous le code (contraste de la coloration)
+    code_fond: Color32,
     base: Option<&'a Path>,
     textures: &'a mut HashMap<PathBuf, Option<TextureHandle>>,
     link: &'a mut Option<String>,
+    /// accent des liens et des cases, assombri en clair s'il se lit mal sur la page
+    accent: Color32,
 }
 
 /// Dessine le texte Markdown (analyse mise en cache dans `view`).
@@ -321,9 +327,14 @@ pub fn show(ui: &mut Ui, view: &mut MdView, text: &str, p: &Palette) {
     } else if view.pending {
         ui.ctx().request_repaint_after(Duration::from_millis(160));
     }
-    let paper = if p.dark { Color32::from_rgb(0x1A, 0x2C, 0x49) } else { Color32::WHITE };
+    // sur un fond d'image, la page est le panneau de verre lui-même (réglé dans l'Apparence)
+    let verre = p.code == Color32::TRANSPARENT;
+    let blend = crate::theme::blend;
+    let paper = if verre { Color32::TRANSPARENT } else if p.dark { blend(p.surface, Color32::WHITE, 0.04) } else { Color32::WHITE };
     let ink = ink_of(p);
-    let code_bg = if p.dark { Color32::from_rgb(0x0D, 0x18, 0x2A) } else { Color32::from_rgb(0xF1, 0xEC, 0xE0) };
+    let code_bg = if verre { p.soft } else if p.dark { p.code } else { Color32::from_rgb(0xF1, 0xEC, 0xE0) };
+    let code_fond = if verre { view.fond } else { code_bg };
+    let accent = if p.dark { p.accent } else { crate::editor::assombrir(p.accent, if verre { view.fond } else { paper }) };
     let MdView { blocks, heights, width, textures, base, link, .. } = view;
     egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
         ui.add_space(14.0);
@@ -340,7 +351,7 @@ pub fn show(ui: &mut Ui, view: &mut MdView, text: &str, p: &Palette) {
                         *width = inner_w;
                     }
                     let clip = ui.clip_rect();
-                    let mut cx = Ctx { p, ink, code_bg, base: base.as_deref(), textures, link };
+                    let mut cx = Ctx { p, ink, code_bg, code_fond, base: base.as_deref(), textures, link, accent };
                     for (i, b) in blocks.iter().enumerate() {
                         let top = ui.cursor().top();
                         let known = heights[i] > 0.0;
@@ -456,7 +467,7 @@ fn inline_row(ui: &mut Ui, o: &[Inl], size: f32, bold: bool, wrap: bool, cx: &mu
         for i in o {
             match i {
                 Inl::Run { text, bold: b, italic, strike, code, link } => {
-                    let t = rich(text, size, *b || bold, *italic, *strike, *code, if link.is_some() { cx.p.accent } else { cx.ink }, cx.code_bg);
+                    let t = rich(text, size, *b || bold, *italic, *strike, *code, if link.is_some() { cx.accent } else { cx.ink }, cx.code_bg);
                     match link {
                         Some(url) => {
                             let r = ui.add(egui::Link::new(t)).on_hover_text(url.as_str());
@@ -515,11 +526,10 @@ fn block(ui: &mut Ui, b: &Block, cx: &mut Ctx, depth: usize) {
                 if !lang.is_empty() && s.len() < 20_000 {
                     let theme = egui_extras::syntax_highlighting::CodeTheme::from_style(ui.style());
                     let mut job = egui_extras::syntax_highlighting::highlight(ui.ctx(), ui.style(), &theme, s, lang);
-                    let clair = socle::theme::couleur::luminance(bg) > 0.5;
                     job.sections.iter_mut().for_each(|x| {
                         x.format.font_id = font.clone();
-                        if clair {
-                            x.format.color = crate::editor::assombrir(x.format.color, bg);
+                        if !cx.p.dark {
+                            x.format.color = crate::editor::assombrir(x.format.color, cx.code_fond);
                         }
                     });
                     ui.add(egui::Label::new(job).wrap_mode(egui::TextWrapMode::Extend));
@@ -542,7 +552,7 @@ fn block(ui: &mut Ui, b: &Block, cx: &mut Ctx, depth: usize) {
                 ui.horizontal_top(|ui| {
                     ui.spacing_mut().item_spacing = vec2(6.0, 2.0);
                     let mark = match (it.task, first) {
-                        (Some(true), _) => RichText::new("☑").size(15.0).color(cx.p.accent),
+                        (Some(true), _) => RichText::new("☑").size(15.0).color(cx.accent),
                         (Some(false), _) => RichText::new("☐").size(15.0).color(cx.p.muted),
                         (None, Some(s)) => RichText::new(format!("{}.", s + n as u64)).size(15.0).color(cx.ink),
                         (None, None) => RichText::new(if depth.is_multiple_of(2) { "•" } else { "◦" }).size(15.0).color(cx.ink),
