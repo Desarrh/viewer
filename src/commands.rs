@@ -169,12 +169,8 @@ impl App {
             "undo" => self.undo_image(),
             "infos" => self.ouvrir_infos(),
             "dossier" => self.dialogue_dossier(),
-            "save" => self.save_current(false),
-            "savecopy" => {
-                let is_text = matches!(self.tabs.get(self.active).map(|t| &t.view), Some(View::Text(_)));
-                self.save_current(is_text);
-            }
-            "replace" => self.save_current(true),
+            "savecopy" => self.save_current(false),
+            "save" | "replace" => self.save_current(true),
             "capture" => self.capture(),
             "cut_fast" => self.cut_media(false),
             "cut_exact" => self.cut_media(true),

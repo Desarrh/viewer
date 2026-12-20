@@ -481,10 +481,7 @@ impl App {
             self.open_paths(ctx, vec![p]);
             return;
         }
-        self.store_position(self.active);
-        let tab = self.load(ctx, p, true);
-        self.tabs[self.active] = tab;
-        self.target = None;
+        self.remplacer_onglet(ctx, p);
     }
 
     fn activate(&mut self, i: usize) {

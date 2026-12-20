@@ -923,7 +923,7 @@ impl App {
         let Some(t) = self.tabs.get(self.active) else { return "accueil".into() };
         let d = match &t.view {
             View::Error(e) => return format!("ERREUR {e}"),
-            View::Image(v) => format!("{}x{} images={}{}", v.dims().0, v.dims().1, v.frames, if v.full { "" } else { " (chargement)" }),
+            View::Image(v) => format!("{}x{} images={}{} zoom={:?}", v.dims().0, v.dims().1, v.frames, if v.full { "" } else { " (chargement)" }, v.zoom),
             View::Text(v) => format!("{} lignes", v.text.lines().count()),
             View::Docx(b) => format!("{} blocs", b.len()),
             View::DocxLoading(_) | View::Attente(_) => "lecture".into(),
@@ -1377,8 +1377,19 @@ impl App {
         let Some(pos) = list.iter().position(|p| *p == t.path) else { return };
         let n = (pos as i32 + dir).rem_euclid(list.len() as i32) as usize;
         let next = list[n].clone();
+        self.remplacer_onglet(ctx, next);
+    }
+
+    /// Ouvre un autre fichier dans l'onglet actif. D'une image à l'autre, le zoom choisi est gardé
+    /// (et la place dans l'image) ; « 0 » revient à l'image entière.
+    fn remplacer_onglet(&mut self, ctx: &egui::Context, p: PathBuf) {
+        let zoom = |t: &Tab| if let View::Image(v) = &t.view { v.zoom } else { None };
         self.store_position(self.active);
-        let tab = self.load(ctx, next, true);
+        let z = zoom(&self.tabs[self.active]);
+        let mut tab = self.load(ctx, p, true);
+        if let View::Image(v) = &mut tab.view {
+            v.zoom = z;
+        }
         self.tabs[self.active] = tab;
         self.target = None;
     }
