@@ -201,7 +201,7 @@ impl App {
                         ui.add_space(6.0);
                         if let Some(o) = &explorer
                             && ui.button(tr!("Afficher dans l'Explorateur")).clicked() {
-                                let _ = std::process::Command::new("explorer").arg(format!("/select,{}", o.display())).spawn();
+                                crate::fichier::montrer(o);
                             }
                     }
                 }
@@ -249,8 +249,8 @@ impl App {
                     }
                     ui.label(RichText::new(tr!("Sortie : {d}", d = b.racine.display())).size(12.5).color(p.muted));
                     ui.horizontal(|ui| {
-                        if b.racine.is_dir() && ui.button(tr!("Afficher le dossier")).clicked() {
-                            let _ = std::process::Command::new("explorer").arg(&b.racine).spawn();
+                        if b.racine.is_dir() && ui.button(tr!("Afficher le dossier")).clicked() && !crate::discret() {
+                            let _ = winx::programme("explorer.exe").arg(&b.racine).spawn();
                         }
                         if ui.button(tr!("Fermer")).clicked() {
                             fermer = true;

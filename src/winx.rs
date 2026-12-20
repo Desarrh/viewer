@@ -8,6 +8,16 @@ use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
 use windows::Win32::UI::Shell::*;
 use windows::core::*;
 
+/// Programme à lancer, jamais de console (CREATE_NO_WINDOW) : lancée par une appli à fenêtre, elle
+/// s'afficherait et pourrait prendre le focus à un jeu en plein écran. Sans effet sur un programme à
+/// fenêtre. Tout lancement passe par ici (vérifié par `lancements_sans_console`).
+pub fn programme(exe: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
+    use std::os::windows::process::CommandExt;
+    let mut c = std::process::Command::new(exe);
+    c.creation_flags(0x0800_0000);
+    c
+}
+
 /// Boîte de dialogue « Ouvrir » native (sélection multiple).
 pub fn open_dialog() -> Vec<PathBuf> {
     let mut out = Vec::new();
@@ -127,6 +137,18 @@ pub fn renommer_inscriptions() {
 
 #[cfg(test)]
 mod tests {
+    /// Aucun `process::Command` ailleurs que dans `programme`.
+    #[test]
+    fn lancements_sans_console() {
+        let motif = ["process::", "Command"].concat();
+        for e in std::fs::read_dir("src").unwrap().flatten() {
+            let t = std::fs::read_to_string(e.path()).unwrap();
+            let n = t.matches(&motif).count() - t.matches(&format!("{motif}Ext")).count();
+            // ici : le type renvoyé, la création et le commentaire ci-dessus ; partout ailleurs, rien
+            assert_eq!(n, if e.file_name() == "winx.rs" { 3 } else { 0 }, "{}", e.path().display());
+        }
+    }
+
     #[test]
     fn commande_ancien_exe() {
         let exe = std::path::Path::new(r"D:\Applis\lecteur-universel\dist\Viewer.exe");

@@ -278,7 +278,7 @@ impl App {
         if self.maj.terminee() && !self.want_exit {
             // la nouvelle version tourne : on enregistre et on quitte (l'aperçu en veille, ancienne version, quitte aussi)
             if let Some(exe) = &self.exe {
-                let _ = std::process::Command::new(exe).arg("--quitter-apercu").spawn();
+                let _ = winx::programme(exe).arg("--quitter-apercu").spawn();
             }
             self.want_exit = true;
         }
