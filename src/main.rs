@@ -747,6 +747,81 @@ fn dev_cli(args: &[String]) {
 #[cfg(not(feature = "dev"))]
 fn dev_cli(_: &[String]) {}
 
+/// Capture sans créer de fenêtre (`LECTEUR_SANS_FENETRE=1`, exe `--features dev`) : l'interface est
+/// dessinée en mémoire, avec les mêmes variables que LECTEUR_SHOT. Rien n'existe pour Windows, donc
+/// rien ne peut gêner un jeu en plein écran.
+#[cfg(feature = "dev")]
+fn capture_sans_fenetre(launch: Vec<PathBuf>) {
+    let var = |n: &str| std::env::var(n).ok();
+    let (w, h): (usize, usize) = var("LECTEUR_SIZE").and_then(|v| v.split_once('x').map(|(a, b)| (a.parse().unwrap_or(1280), b.parse().unwrap_or(800)))).unwrap_or((1280, 800));
+    let ms: u128 = var("LECTEUR_SHOT_MS").and_then(|v| v.parse().ok()).unwrap_or(2500);
+    let Some(shot) = var("LECTEUR_SHOT") else { return };
+    let mut script: Vec<(u128, String)> = var("LECTEUR_EVENTS").map(|v| v.split(';').filter_map(|e| e.split_once(':').map(|(t, c)| (t.trim().parse().unwrap_or(0), c.trim().to_string()))).collect()).unwrap_or_default();
+    media::init_main();
+    let ctx = egui::Context::default();
+    let mut app = app::App::new(&ctx, app::Settings::load());
+    app.open_paths(&ctx, launch);
+    app.test_env(&ctx);
+    let mut rendu = EguiSoftwareRender::new(ColorFieldOrder::Bgra);
+    let (t0, mut pos, mut n) = (Instant::now(), egui::Pos2::ZERO, 0);
+    loop {
+        let t = t0.elapsed();
+        let mut raw = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(w as f32, h as f32))), time: Some(t.as_secs_f64()), focused: true, ..Default::default() };
+        while script.first().is_some_and(|e| e.0 <= t.as_millis()) {
+            let cmd = script.remove(0).1;
+            match cmd.split_whitespace().collect::<Vec<_>>()[..] {
+                ["move", x, y] => {
+                    pos = egui::pos2(x.parse().unwrap_or(0.0), y.parse().unwrap_or(0.0));
+                    raw.events.push(egui::Event::PointerMoved(pos));
+                }
+                [b @ ("down" | "up")] => raw.events.push(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: b == "down", modifiers: Default::default() }),
+                [m @ ("key" | "ctrl"), k] => {
+                    let modifiers = if m == "ctrl" { egui::Modifiers { ctrl: true, command: true, ..Default::default() } } else { Default::default() };
+                    raw.events.push(egui::Event::ModifiersChanged(modifiers));
+                    if m == "ctrl" {
+                        script.insert(0, (t.as_millis() + 1, "release".into()));
+                    }
+                    raw.events.extend(egui::Key::from_name(k).map(|key| egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers }));
+                }
+                ["release"] => raw.events.push(egui::Event::ModifiersChanged(Default::default())),
+                ["text", ..] => raw.events.push(egui::Event::Text(cmd["text ".len()..].to_string())),
+                _ => {}
+            }
+        }
+        app.px = (w as u32, h as u32);
+        let mut out = ctx.run_ui(raw, |ui| app.draw(ui));
+        if let Some(fs) = app.want_fullscreen.take() {
+            app.fullscreen = fs;
+        }
+        let mut textures = std::mem::take(&mut out.textures_delta);
+        let prims = ctx.tessellate(out.shapes, out.pixels_per_point);
+        let mut buf = vec![0u32; w * h];
+        app.hab.composer(&ctx, &mut buf, w, h);
+        if let Some((r, fw, fh, px)) = app.video_blit().filter(|v| v.1 > 0 && v.2 > 0) {
+            let (fw, fh) = (fw as usize, fh as usize);
+            for y in (r.top().max(0.0) as usize)..(r.bottom() as usize).min(h) {
+                for x in (r.left().max(0.0) as usize)..(r.right() as usize).min(w) {
+                    let (u, v) = ((x as f32 - r.left()) / r.width(), (y as f32 - r.top()) / r.height());
+                    buf[y * w + x] = px[((v * fh as f32) as usize).min(fh - 1) * fw + ((u * fw as f32) as usize).min(fw - 1)];
+                }
+            }
+        }
+        rendu.render(&mut BufferMutRef::new(bytemuck::cast_slice_mut(&mut buf), w, h), &prims, &textures, out.pixels_per_point);
+        textures.clear();
+        if n == 0 {
+            app.installer_affiche(&ctx);
+        }
+        n += 1;
+        if t.as_millis() >= ms {
+            let rgba: Vec<u8> = buf.iter().flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8, 255]).collect();
+            let _ = image::save_buffer(&shot, &rgba, w as u32, h as u32, image::ColorType::Rgba8);
+            let _ = std::fs::write(format!("{shot}.txt"), app.status_line());
+            std::process::exit(0);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(30));
+    }
+}
+
 /// `--convert <format> [--sous-dossiers] [--sortie <dossier>] <fichiers ou dossiers…>`.
 /// Un fichier est converti à côté de lui. Un dossier l'est dans un dossier voisin « Nom (FORMAT) »
 /// (ou `--sortie`), structure conservée, rien n'est écrasé ; ce qui n'a pas de conversion vers ce
@@ -1030,6 +1105,11 @@ fn main() {
     }
     // Chemins absolus : l'instance qui les reçoit n'a pas le même dossier courant.
     let launch: Vec<PathBuf> = args.iter().map(PathBuf::from).filter(|p| p.exists()).map(|p| std::path::absolute(&p).unwrap_or(p)).collect();
+    #[cfg(feature = "dev")]
+    if std::env::var_os("LECTEUR_SANS_FENETRE").is_some() {
+        capture_sans_fenetre(launch);
+        std::process::exit(1);
+    }
     // --apercu : aperçu rapide (Espace dans l'Explorateur), Échap le referme
     // --fermer-apercu : referme l'aperçu affiché (pour l'explorateur, et pour les tests sans clavier)
     // --quitter-apercu : l'instance d'aperçu (même en veille) se termine (mise à jour installée)

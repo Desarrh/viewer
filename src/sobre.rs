@@ -292,7 +292,10 @@ impl App {
                 }
                 let Some(pl) = m.p.as_mut() else { return };
                 boucle(pl, sel, m.loop_sel);
-                onde(ui, c.shrink2(vec2(24.0, 0.0)), m.peaks.as_deref(), pl, sel, coupe, &p);
+                // verre sous l'onde : lisible sur n'importe quel fond
+                let h = (c.height() * 0.62).min(330.0);
+                self.hab.marquer(ui.ctx(), Rect::from_center_size(c.center(), vec2(c.width(), h)), 10.0);
+                onde(ui, Rect::from_center_size(c.center(), vec2(c.width() - 48.0, h * 1.4)), m.peaks.as_deref(), pl, sel, coupe, &p);
             }
             _ => {}
         }
@@ -566,7 +569,7 @@ impl App {
                 Volet::Dossier => self.v_dossier(ui, nb, pos, acts),
                 Volet::Pages => self.v_pages(ui, c),
                 Volet::Convertir => {
-                    let cv = Rect::from_min_size(c.min, vec2(c.width(), c.height().min(310.0)));
+                    let cv = Rect::from_min_size(c.min, vec2(c.width(), c.height().min(250.0)));
                     self.b_convertir(ui, cv, c.left() + 8.0, c.right() - 8.0, &p, acts, false);
                 }
                 _ => {
@@ -886,7 +889,7 @@ fn menu_sous_titres(rst: &egui::Response, m: &mut MedV, acts: &mut Vec<Act>) -> 
 /// crochets de l'extrait sont affichés et se déplacent.
 fn onde(ui: &Ui, r: Rect, pk: Option<&[f32]>, pl: &mut Player, sel: &mut (Option<f64>, Option<f64>), coupe: bool, p: &Palette) {
     let dur = pl.duration.max(0.001);
-    let haut = (r.height() * 0.3).clamp(20.0, 170.0);
+    let haut = (r.height() * 0.28).clamp(20.0, 170.0);
     let bas = haut * 0.35;
     let y = r.center().y + (haut - bas) / 2.0;
     let (x0, x1) = (r.left(), r.right());

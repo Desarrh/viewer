@@ -689,7 +689,12 @@ impl App {
         let a = texte(ui, pos2(cx, y + 9.0), Align2::LEFT_TOP, &kind::human_size(size), mono(15.0), p.muted);
         icone(ui, pos2(a.right() + 14.0, a.center().y), 14.0, Icon::ArrowRight, p.muted);
         let apres = fait.map(kind::human_size).unwrap_or_else(|| tg.label().to_string());
-        texte_max(ui, pos2(a.right() + 28.0, y), Align2::LEFT_TOP, &apres, fb(28.0), p.text, cx1 - a.right() - 150.0);
+        if carte {
+            texte_max(ui, pos2(a.right() + 28.0, y), Align2::LEFT_TOP, &apres, fb(28.0), p.text, cx1 - a.right() - 150.0);
+        } else {
+            let q = if matches!(tg, Target::Jpg | Target::Webp) { 124.0 } else { 0.0 };
+            texte_max(ui, pos2(a.right() + 28.0, a.center().y), Align2::LEFT_CENTER, &apres, fb(15.0), p.text, cx1 - a.right() - 28.0 - q);
+        }
         // qualité (JPG, WEBP) : glisser sur la valeur
         let q = match tg {
             Target::Jpg => Some(&mut opts.jpg_quality),
