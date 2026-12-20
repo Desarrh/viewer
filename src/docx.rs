@@ -29,7 +29,7 @@ pub fn parse(path: &str) -> Result<Vec<Block>, String> {
     let mut xml = String::new();
     z.by_name("word/document.xml").map_err(|e| e.to_string())?.take(MAX_XML + 1).read_to_string(&mut xml).map_err(|e| e.to_string())?;
     if xml.len() as u64 > MAX_XML {
-        return Err(socle::tr!("Document trop gros (plus de 64 Mo de texte).").into());
+        return Err(socle::tr!("Document trop gros (64 Mo max).").into());
     }
     // Relations : identifiant (rId…) → fichier image (media/image1.png)
     let mut rels = std::collections::HashMap::new();

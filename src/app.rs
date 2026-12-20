@@ -91,33 +91,33 @@ pub fn raccourcis_lecteur(s: &Settings) -> Vec<socle::ui::raccourcis::Entree> {
     let maj = M::SHIFT;
     let ctrl_maj = M { shift: true, ..M::COMMAND };
     let defauts: [(&str, &str, M, K); 29] = [
-        ("table", tr!("Retoucher, convertir (B) / regarder (A)"), M::NONE, K::T),
+        ("table", tr!("Atelier"), M::NONE, K::T),
         ("volet", tr!("Volet"), M::NONE, K::P),
         ("epuree", tr!("Vue épurée"), M::NONE, K::Tab),
         ("plein", tr!("Plein écran"), M::NONE, K::F),
-        ("ouvrir", tr!("Ouvrir un fichier…"), M::COMMAND, K::O),
+        ("ouvrir", tr!("Ouvrir…"), M::COMMAND, K::O),
         ("fermer", tr!("Fermer l'onglet"), M::COMMAND, K::W),
-        ("annuler", tr!("Annuler la modification"), M::COMMAND, K::Z),
-        ("supprimer", tr!("Mettre à la corbeille"), M::NONE, K::Delete),
+        ("annuler", tr!("Annuler"), M::COMMAND, K::Z),
+        ("supprimer", tr!("Supprimer"), M::NONE, K::Delete),
         ("renommer", tr!("Renommer…"), M::NONE, K::F2),
         ("montrer", info_montrer(), ctrl_maj, K::E),
         ("chemin", tr!("Copier le chemin"), ctrl_maj, K::C),
-        ("comparer", tr!("Comparer deux images"), M::NONE, K::M),
+        ("comparer", tr!("Comparer"), M::NONE, K::M),
         ("lecture", tr!("Lecture / pause"), M::NONE, K::Space),
-        ("recul10", tr!("Reculer de 10 s"), M::NONE, K::J),
-        ("avance10", tr!("Avancer de 10 s"), M::NONE, K::L),
+        ("recul10", tr!("−10 s"), M::NONE, K::J),
+        ("avance10", tr!("+10 s"), M::NONE, K::L),
         ("imgprec", tr!("Image vidéo précédente"), M::NONE, K::Comma),
         ("imgsuiv", tr!("Image vidéo suivante"), M::NONE, K::Period),
-        ("debut", tr!("Début de la coupe ici"), M::NONE, K::I),
-        ("fin", tr!("Fin de la coupe ici"), M::NONE, K::O),
-        ("toutgarder", tr!("Tout garder (annuler la sélection)"), M::NONE, K::X),
-        ("capture", tr!("Capturer l'image en PNG"), M::NONE, K::C),
-        ("soustitres", tr!("Sous-titres oui / non"), M::NONE, K::V),
+        ("debut", tr!("Début ici"), M::NONE, K::I),
+        ("fin", tr!("Fin ici"), M::NONE, K::O),
+        ("toutgarder", tr!("Tout garder"), M::NONE, K::X),
+        ("capture", tr!("Capturer l'image"), M::NONE, K::C),
+        ("soustitres", tr!("Sous-titres"), M::NONE, K::V),
         ("stmoins", tr!("Sous-titres plus tôt"), M::NONE, K::G),
         ("stplus", tr!("Sous-titres plus tard"), M::NONE, K::H),
         ("fortsuiv", tr!("Point fort suivant"), M::NONE, K::N),
         ("fortprec", tr!("Point fort précédent"), maj, K::N),
-        ("exporter", tr!("Exporter ce moment (±10 s)"), M::NONE, K::E),
+        ("exporter", tr!("Exporter (±10 s)"), M::NONE, K::E),
         ("pivoterd", tr!("Pivoter à droite"), M::NONE, K::R),
         ("pivoterg", tr!("Pivoter à gauche"), maj, K::R),
     ];
@@ -143,7 +143,7 @@ const ID_TOUCHES: [&str; 29] = [
 
 /// « Afficher dans Files », ou dans l'Explorateur Windows si Files n'est pas là.
 fn info_montrer() -> &'static str {
-    if crate::fichier::files().is_some() { tr!("Afficher dans Files") } else { tr!("Afficher dans l'Explorateur") }
+    if crate::fichier::files().is_some() { tr!("Afficher dans Files") } else { tr!("Voir dans le dossier") }
 }
 
 /// Accent des maquettes : ambre pour A (regarder) ; B (retoucher) passe au rouge tant que
@@ -1105,7 +1105,7 @@ impl App {
                 m.sub_offset = 0.0;
                 self.say(tr!("Sous-titres chargés ({n} réplique)|Sous-titres chargés ({n} répliques)", n = n), false);
             }
-            None => self.say(tr!("Fichier de sous-titres illisible"), true),
+            None => self.say(tr!("Sous-titres illisibles"), true),
         }
         true
     }
@@ -1146,7 +1146,7 @@ impl App {
                                 k = Kind::Zip;
                                 self.lire_archive(&path, k)
                             }
-                            None => View::Error(tr!("Fichier binaire : pas d'aperçu possible.").into()),
+                            None => View::Error(tr!("Fichier binaire, pas d'aperçu.").into()),
                             Some(d) => {
                                 k = Kind::Text; // extension inconnue, mais c'est du texte
                                 let lang = kind::ext(&path);
@@ -1373,7 +1373,7 @@ impl App {
         }
         if self.tabs[i].dirty() && !self.tabs[i].confirm_close {
             self.tabs[i].confirm_close = true;
-            self.say(tr!("Modifications non enregistrées : fermez à nouveau pour les abandonner."), true);
+            self.say(tr!("Non enregistré. Fermez encore pour abandonner."), true);
             return;
         }
         self.store_position(i);
@@ -1387,7 +1387,7 @@ impl App {
     fn neighbour(&mut self, ctx: &egui::Context, dir: i32) {
         let Some(t) = self.tabs.get(self.active) else { return };
         if t.dirty() {
-            self.say(tr!("Enregistrez d'abord vos modifications."), true);
+            self.say(tr!("Enregistrez d'abord."), true);
             return;
         }
         let list = self.neighbours(self.active);
@@ -1439,7 +1439,7 @@ impl App {
             return true;
         }
         self.quit_warned = true;
-        self.say(tr!("Modifications non enregistrées : fermez à nouveau pour les abandonner."), true);
+        self.say(tr!("Non enregistré. Fermez encore pour abandonner."), true);
         false
     }
 
@@ -1455,7 +1455,7 @@ impl App {
             if let View::Text(v) = &mut self.tabs[i].view
                 && !v.ed.disk_changed && crate::textdoc::stamp(&path) != v.stamp {
                     v.ed.disk_changed = true;
-                    self.toasts.info(tr!("Le fichier a changé sur le disque : rechargez-le avant d'enregistrer."));
+                    self.toasts.info(tr!("Fichier modifié ailleurs : rechargez-le d'abord."));
                 }
         }
         if recharger {
@@ -1717,7 +1717,7 @@ impl App {
                             v.som_rx = None;
                             if s.is_empty() {
                                 v.som_open = false;
-                                self.toasts.info(tr!("Ce PDF n'a pas de sommaire."));
+                                self.toasts.info(tr!("Pas de sommaire."));
                             }
                             v.som = Some(s);
                         }
@@ -1745,10 +1745,10 @@ impl App {
                         let txt = t.get(pg as usize).cloned().unwrap_or_default();
                         v.copy_page = None;
                         if txt.trim().is_empty() {
-                            self.toasts.error(tr!("Pas de texte sur cette page (PDF scanné ?)"));
+                            self.toasts.error(tr!("Pas de texte (scan ?)"));
                         } else {
                             ctx.copy_text(txt);
-                            self.toasts.ok(tr!("Texte de la page copié"));
+                            self.toasts.ok(tr!("Page copiée"));
                         }
                     }
                     if (v.find_open || v.copy_page.is_some() || std::env::var("LECTEUR_PDF_TEXTE").is_ok()) && v.texts.is_none() && v.texts_rx.is_none() {
@@ -2040,7 +2040,7 @@ impl App {
                     self.basculer_sous_titres();
                 }
                 if no_subs {
-                    self.say(tr!("Pas de sous-titres : glissez un fichier .srt ou .vtt sur la vidéo pour y chercher une phrase."), true);
+                    self.say(tr!("Pas de sous-titres. Déposez un .srt ou .vtt."), true);
                 }
                 if export {
                     self.export_moment();
@@ -2248,7 +2248,7 @@ impl App {
         }
         let img = pl.capture();
         let Some(img) = img else {
-            self.say(tr!("Capture impossible pour l'instant."), true);
+            self.say(tr!("Capture impossible."), true);
             return;
         };
         let out = kind::free_path(&dir, &format!("{stem} {}", hms(at).replace(':', "m")), "png");
@@ -2260,7 +2260,7 @@ impl App {
         match saved {
             Ok(_) => {
                 self.last_out = vec![out.clone()];
-                self.say(if clip { tr!("Image capturée et copiée : {f}", f = out.file_name().unwrap_or_default().to_string_lossy()) } else { tr!("Image capturée : {f}", f = out.file_name().unwrap_or_default().to_string_lossy()) }, false);
+                self.say(if clip { tr!("Capturée et copiée : {f}", f = out.file_name().unwrap_or_default().to_string_lossy()) } else { tr!("Capturée : {f}", f = out.file_name().unwrap_or_default().to_string_lossy()) }, false);
             }
             Err(e) => self.say(e.to_string(), true),
         }
@@ -2319,7 +2319,7 @@ impl App {
                 m.pistes = p.pistes(titres);
                 self.say(tr!("Piste audio : {p}", p = x.nom), false);
             }
-            Err(e) => self.say(tr!("Cette piste audio ne peut pas être lue : {e}", e = e.message()), true),
+            Err(e) => self.say(tr!("Piste illisible : {e}", e = e.message()), true),
         }
     }
 
@@ -2340,7 +2340,7 @@ impl App {
     fn cut_media(&mut self, precise: bool) {
         let Some(t) = self.tabs.get(self.active) else { return };
         let Some((a, b)) = t.range() else {
-            self.say(tr!("Choisissez d'abord une plage : rapprochez les poignées, ou touches I / O."), true);
+            self.say(tr!("Choisissez un début et une fin (I, O)."), true);
             return;
         };
         let src = t.path.clone();
@@ -2391,7 +2391,7 @@ impl App {
     fn edit_image(&mut self, what: &str) {
         let Some(View::Image(v)) = self.tabs.get_mut(self.active).map(|t| &mut t.view) else { return };
         if !v.full {
-            self.toasts.info(tr!("Image encore en chargement…"));
+            self.toasts.info(tr!("Chargement…"));
             return;
         }
         v.disp = None;
@@ -2456,7 +2456,7 @@ impl App {
         if let (true, View::Text(v)) = (replace, &mut t.view)
             && (v.ed.disk_changed || crate::textdoc::stamp(&path) != v.stamp) {
                 v.ed.disk_changed = true;
-                self.toasts.error(tr!("Le fichier a changé sur le disque : rechargez-le, ou enregistrez une copie (Ctrl+Maj+S)."));
+                self.toasts.error(tr!("Fichier modifié ailleurs : rechargez-le ou faites une copie (Ctrl+Maj+S)."));
                 return;
             }
         if replace {

@@ -18,29 +18,29 @@ impl App {
         let has = !self.tabs.is_empty();
         let kind = self.tabs.get(self.active).map(|t| t.kind);
         let f = tr!("Fichier");
-        v.push(Command::new("open", tr!("Ouvrir un fichier…")).group(f).keys(self.touche("ouvrir")).icon(Icon::Open));
+        v.push(Command::new("open", tr!("Ouvrir…")).group(f).keys(self.touche("ouvrir")).icon(Icon::Open));
         v.push(Command::new("close", tr!("Fermer l'onglet")).group(f).keys(self.touche("fermer")).icon(Icon::Close).enabled(has));
-        v.push(Command::new("next", tr!("Fichier suivant du dossier")).group(f).keys("PgSuiv").icon(Icon::Next).enabled(has));
-        v.push(Command::new("prev", tr!("Fichier précédent du dossier")).group(f).keys("PgPréc").icon(Icon::Back).enabled(has));
-        v.push(Command::new("supprimer", tr!("Mettre à la corbeille")).group(f).keys(self.touche("supprimer")).icon(Icon::Trash).enabled(has));
+        v.push(Command::new("next", tr!("Fichier suivant")).group(f).keys("PgSuiv").icon(Icon::Next).enabled(has));
+        v.push(Command::new("prev", tr!("Fichier précédent")).group(f).keys("PgPréc").icon(Icon::Back).enabled(has));
+        v.push(Command::new("supprimer", tr!("Supprimer")).group(f).keys(self.touche("supprimer")).icon(Icon::Trash).enabled(has));
         v.push(Command::new("renommer", tr!("Renommer…")).group(f).keys(self.touche("renommer")).icon(Icon::Edit).enabled(has));
         v.push(Command::new("montrer", info_montrer()).group(f).keys(self.touche("montrer")).icon(Icon::Folder).enabled(has));
         v.push(Command::new("chemin", tr!("Copier le chemin")).group(f).keys(self.touche("chemin")).icon(Icon::Link).enabled(has));
         if let Some(a) = &self.annulable {
             v.push(Command::new("defaire", a.libelle()).group(f).keys(self.touche("annuler")).icon(Icon::Undo));
         }
-        v.push(Command::new("openwith", tr!("Ajouter à « Ouvrir avec » de Windows")).group(f));
+        v.push(Command::new("openwith", tr!("Ajouter à « Ouvrir avec »")).group(f));
         v.push(Command::new("dossier", tr!("Convertir un dossier…")).group(f).icon(Icon::Folder));
-        v.push(Command::new("update", tr!("Vérifier les mises à jour")).group(f).icon(Icon::Refresh));
+        v.push(Command::new("update", tr!("Mises à jour")).group(f).icon(Icon::Refresh));
         let g = tr!("Vue");
         let sombre = self.hab.sombre();
-        v.push(Command::new("table", if self.table { tr!("Regarder (A)") } else { tr!("Retoucher, convertir (B)") }).group(g).keys(self.touche("table")).icon(if self.table { Icon::Eye } else { Icon::Crop }).enabled(has));
+        v.push(Command::new("table", if self.table { tr!("Quitter l'atelier") } else { tr!("Atelier") }).group(g).keys(self.touche("table")).icon(if self.table { Icon::Eye } else { Icon::Crop }).enabled(has));
         v.push(Command::new("theme", if sombre { tr!("Thème clair") } else { tr!("Thème sombre") }).group(g).icon(if sombre { Icon::Sun } else { Icon::Moon }));
         v.push(Command::new("volet", tr!("Volet")).group(g).keys(self.touche("volet")).icon(Icon::Panel).enabled(has));
-        v.push(Command::new("clean", tr!("Vue épurée / normale")).group(g).keys(self.touche("epuree")).icon(Icon::Clean).enabled(has));
+        v.push(Command::new("clean", tr!("Vue épurée")).group(g).keys(self.touche("epuree")).icon(Icon::Clean).enabled(has));
         v.push(Command::new("full", tr!("Plein écran")).group(g).keys(self.touche("plein")).icon(Icon::Fullscreen).enabled(has));
         v.push(Command::new("reglages", tr!("Réglages…")).group(g).icon(Icon::Settings));
-        v.push(Command::new("help", tr!("Tous les raccourcis")).group(g).keys("F1").icon(Icon::Keyboard));
+        v.push(Command::new("help", tr!("Raccourcis")).group(g).keys("F1").icon(Icon::Keyboard));
         match kind {
             Some(Kind::Image) => {
                 let g = tr!("Image");
@@ -48,19 +48,19 @@ impl App {
                 v.push(Command::new("img:Pivoter à droite", tr!("Pivoter à droite")).group(g).keys(self.touche("pivoterd")).icon(Icon::RotR));
                 v.push(Command::new("img:Miroir horizontal", tr!("Miroir horizontal")).group(g).icon(Icon::FlipH));
                 v.push(Command::new("img:Miroir vertical", tr!("Miroir vertical")).group(g).icon(Icon::FlipV));
-                v.push(Command::new("comparer", if self.cmp.is_some() { tr!("Quitter la comparaison") } else { tr!("Comparer deux images") }).group(g).keys(self.touche("comparer")).icon(Icon::Half));
+                v.push(Command::new("comparer", if self.cmp.is_some() { tr!("Fermer la comparaison") } else { tr!("Comparer") }).group(g).keys(self.touche("comparer")).icon(Icon::Half));
                 v.push(Command::new("crop", tr!("Rogner")).group(g).icon(Icon::Crop));
-                v.push(Command::new("img:Réduire 50 %", tr!("Réduire à 50 %")).group(g));
-                v.push(Command::new("img:Limiter à 1920 px", tr!("Limiter à 1920 px")).group(g));
-                v.push(Command::new("infos", tr!("Supprimer les infos (GPS, appareil, date)…")).group(g).icon(Icon::Shield));
-                v.push(Command::new("undo", tr!("Annuler la modification")).group(g).keys(self.touche("annuler")).icon(Icon::Undo));
+                v.push(Command::new("img:Réduire 50 %", tr!("Réduire 50 %")).group(g));
+                v.push(Command::new("img:Limiter à 1920 px", tr!("Max 1920 px")).group(g));
+                v.push(Command::new("infos", tr!("Supprimer GPS et infos…")).group(g).icon(Icon::Shield));
+                v.push(Command::new("undo", tr!("Annuler")).group(g).keys(self.touche("annuler")).icon(Icon::Undo));
                 v.push(Command::new("savecopy", tr!("Enregistrer une copie")).group(g).keys("Ctrl+S").icon(Icon::Save));
                 v.push(Command::new("replace", tr!("Remplacer l'original")).group(g).keys("Ctrl+Maj+S"));
             }
             Some(Kind::Pdf) => {
                 let g = "PDF";
                 v.push(Command::new("sommaire", tr!("Sommaire")).group(g).icon(Icon::ListView));
-                v.push(Command::new("double", if self.s.pdf_double { tr!("Une page à la fois") } else { tr!("Deux pages côte à côte") }).group(g).icon(Icon::Panel));
+                v.push(Command::new("double", if self.s.pdf_double { tr!("Une page") } else { tr!("Deux pages") }).group(g).icon(Icon::Panel));
                 for (i, (lab, ic)) in teintes().into_iter().enumerate() {
                     v.push(Command::new(format!("teinte:{i}"), lab).group(g).icon(ic).enabled(self.s.pdf_teinte as usize != i));
                 }
@@ -72,15 +72,15 @@ impl App {
             Some(Kind::Audio) | Some(Kind::Video) => {
                 let g = tr!("Lecture");
                 v.push(Command::new("play", tr!("Lecture / pause")).group(g).keys(self.touche("lecture")).icon(Icon::Play));
-                v.push(Command::new("back10", tr!("Reculer de 10 s")).group(g).keys(self.touche("recul10")).icon(Icon::Back10));
-                v.push(Command::new("fwd10", tr!("Avancer de 10 s")).group(g).keys(self.touche("avance10")).icon(Icon::Fwd10));
-                v.push(Command::new("in", tr!("Début de la coupe ici")).group(tr!("Montage")).keys(self.touche("debut")).icon(Icon::MarkIn));
-                v.push(Command::new("out", tr!("Fin de la coupe ici")).group(tr!("Montage")).keys(self.touche("fin")).icon(Icon::MarkOut));
-                v.push(Command::new("keepall", tr!("Tout garder (annuler la sélection)")).group(tr!("Montage")).keys(self.touche("toutgarder")));
-                v.push(Command::new("loop", tr!("Boucle sur la sélection")).group(tr!("Montage")).icon(Icon::Loop));
-                v.push(Command::new("extract", tr!("Extraire la sélection")).group(tr!("Montage")).keys("Ctrl+S").icon(Icon::Scissors));
-                v.push(Command::new("cut_fast", tr!("Couper la sélection (rapide)")).group(tr!("Montage")).icon(Icon::Scissors));
-                v.push(Command::new("cut_exact", tr!("Couper la sélection (précis)")).group(tr!("Montage")).icon(Icon::Scissors));
+                v.push(Command::new("back10", tr!("−10 s")).group(g).keys(self.touche("recul10")).icon(Icon::Back10));
+                v.push(Command::new("fwd10", tr!("+10 s")).group(g).keys(self.touche("avance10")).icon(Icon::Fwd10));
+                v.push(Command::new("in", tr!("Début ici")).group(tr!("Montage")).keys(self.touche("debut")).icon(Icon::MarkIn));
+                v.push(Command::new("out", tr!("Fin ici")).group(tr!("Montage")).keys(self.touche("fin")).icon(Icon::MarkOut));
+                v.push(Command::new("keepall", tr!("Tout garder")).group(tr!("Montage")).keys(self.touche("toutgarder")));
+                v.push(Command::new("loop", tr!("Boucle")).group(tr!("Montage")).icon(Icon::Loop));
+                v.push(Command::new("extract", tr!("Extraire")).group(tr!("Montage")).keys("Ctrl+S").icon(Icon::Scissors));
+                v.push(Command::new("cut_fast", tr!("Couper (rapide)")).group(tr!("Montage")).icon(Icon::Scissors));
+                v.push(Command::new("cut_exact", tr!("Couper (précis)")).group(tr!("Montage")).icon(Icon::Scissors));
                 if let Some(View::Media(m)) = self.tabs.get(self.active).map(|t| &t.view) {
                     for (i, x) in m.pistes.iter().enumerate() {
                         v.push(Command::new(format!("piste:{i}"), tr!("Piste audio : {p}", p = x.nom)).group(g).icon(Icon::Audio).enabled(!x.active));
@@ -90,12 +90,12 @@ impl App {
                     }
                 }
                 if kind == Some(Kind::Video) {
-                    v.push(Command::new("capture", tr!("Capturer l'image en PNG")).group(g).keys(self.touche("capture")).icon(Icon::Camera));
-                    v.push(Command::new("subs", tr!("Sous-titres oui / non")).group(g).keys(self.touche("soustitres")).icon(Icon::Subs));
-                    v.push(Command::new("sfind", tr!("Chercher une phrase dans les sous-titres")).group(g).keys("Ctrl+F").icon(Icon::Search));
+                    v.push(Command::new("capture", tr!("Capturer l'image")).group(g).keys(self.touche("capture")).icon(Icon::Camera));
+                    v.push(Command::new("subs", tr!("Sous-titres")).group(g).keys(self.touche("soustitres")).icon(Icon::Subs));
+                    v.push(Command::new("sfind", tr!("Chercher dans les sous-titres")).group(g).keys("Ctrl+F").icon(Icon::Search));
                     v.push(Command::new("mom_next", tr!("Point fort suivant")).group(tr!("Points forts")).keys(self.touche("fortsuiv")).icon(Icon::Bolt));
                     v.push(Command::new("mom_prev", tr!("Point fort précédent")).group(tr!("Points forts")).keys(self.touche("fortprec")).icon(Icon::Bolt));
-                    v.push(Command::new("mom_export", tr!("Exporter ce moment (±10 s)")).group(tr!("Points forts")).keys(self.touche("exporter")).icon(Icon::Scissors));
+                    v.push(Command::new("mom_export", tr!("Exporter (±10 s)")).group(tr!("Points forts")).keys(self.touche("exporter")).icon(Icon::Scissors));
                 }
             }
             _ => {}
@@ -147,7 +147,7 @@ impl App {
             "double" => self.s.pdf_double = !self.s.pdf_double,
             "defaire" => self.annuler_fichier(),
             "openwith" => match winx::register_open_with() {
-                Ok(n) => self.toasts.ok(tr!("Inscrit pour {n} extensions : clic droit › Ouvrir avec › Viewer", n = n)),
+                Ok(n) => self.toasts.ok(tr!("Ajouté à « Ouvrir avec » ({n} types)", n = n)),
                 Err(e) => self.toasts.error(e),
             },
             "update" => {
@@ -188,7 +188,7 @@ impl App {
                         m.sac.reset();
                         return;
                     }
-                self.toasts.error(tr!("Pas de sous-titres : glissez un fichier .srt ou .vtt sur la vidéo pour y chercher une phrase."));
+                self.toasts.error(tr!("Pas de sous-titres. Déposez un .srt ou .vtt."));
             }
             _ => {
                 if let Some(f) = id.strip_prefix("st:").and_then(|n| n.parse().ok()) {

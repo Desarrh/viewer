@@ -268,8 +268,8 @@ impl App {
                 docx_page(ui, c, b, &p);
                 self.nets.push(c);
             }
-            View::DocxLoading(_) => attente(ui, tr!("Ouverture du document…")),
-            View::Attente(_) => attente(ui, tr!("Ouverture de l'archive…")),
+            View::DocxLoading(_) => attente(ui, tr!("Ouverture…")),
+            View::Attente(_) => attente(ui, tr!("Ouverture…")),
             View::Error(e) => {
                 let g = ui.painter().layout(e.clone(), f(16.0), p.muted, (c.width() - 40.0).clamp(80.0, 560.0));
                 ui.painter().galley(c.center() - g.size() / 2.0, g, p.muted);
@@ -325,7 +325,7 @@ impl App {
         }
         let mut droite = x_icones - 12.0;
         if dirty {
-            let (lab, info) = if texte_ { (tr!("Enregistrer"), tr!("Enregistrer (Ctrl+S)")) } else { (tr!("Enregistrer une copie"), tr!("Enregistrer une copie (Ctrl+S)")) };
+            let (lab, info) = if texte_ { (tr!("Enregistrer"), tr!("Enregistrer (Ctrl+S)")) } else { (tr!("Copie"), tr!("Enregistrer une copie (Ctrl+S)")) };
             let w = ui.painter().layout_no_wrap(lab.to_string(), f(14.0), p.text).size().x + 52.0;
             let rb = Rect::from_min_size(pos2(droite - w, y - 16.0), vec2(w, 32.0));
             if btn(ui, "enreg", rb, Genre::Principal, false, false, lab, Some(Icon::Save), info, &p).clicked() {
@@ -375,17 +375,17 @@ impl App {
         let kind = self.tabs[self.active].kind;
         let mut items: Vec<Option<(&str, Icon, &str, String)>> = vec![Some(("open", Icon::Open, tr!("Ouvrir…"), self.touche("ouvrir"))), None];
         items.push(Some(("renommer", Icon::Edit, tr!("Renommer…"), self.touche("renommer"))));
-        items.push(Some(("supprimer", Icon::Trash, tr!("Mettre à la corbeille"), self.touche("supprimer"))));
+        items.push(Some(("supprimer", Icon::Trash, tr!("Supprimer"), self.touche("supprimer"))));
         items.push(Some(("montrer", Icon::Folder, info_montrer(), self.touche("montrer"))));
         items.push(Some(("chemin", Icon::Link, tr!("Copier le chemin"), self.touche("chemin"))));
         items.push(None);
         if kind == Kind::Image && !erreur {
-            items.push(Some(("comparer", Icon::Half, tr!("Comparer deux images"), self.touche("comparer"))));
+            items.push(Some(("comparer", Icon::Half, tr!("Comparer"), self.touche("comparer"))));
         }
         if !erreur && !convert::targets(kind, &kind::ext(&self.tabs[self.active].path)).is_empty() {
             items.push(Some(("table", Icon::Crop, tr!("Atelier"), self.touche("table"))));
         }
-        items.push(Some(("palette", Icon::Command, tr!("Toutes les commandes"), "Ctrl+K".into())));
+        items.push(Some(("palette", Icon::Command, tr!("Commandes"), "Ctrl+K".into())));
         items.push(Some(("reglages", Icon::Settings, tr!("Réglages…"), String::new())));
         let p = self.pal;
         Popup::menu(resp)
@@ -643,7 +643,7 @@ impl App {
         let t = super::commands::teintes();
         let n = self.s.pdf_teinte as usize % t.len();
         g.x = c.right() - 72.0;
-        if g.ico("double", Icon::Half, v.double, tr!("Deux pages côte à côte")).clicked() {
+        if g.ico("double", Icon::Half, v.double, tr!("Deux pages")).clicked() {
             self.s.pdf_double = !self.s.pdf_double;
         }
         if g.ico("teinte", t[n].1, n > 0, &tr!("{t} · clic : changer", t = t[n].0)).clicked() {
@@ -710,13 +710,13 @@ impl App {
             Some(("img:Miroir vertical", Icon::FlipV, tr!("Miroir vertical"))),
             None,
             Some(("crop", Icon::Crop, tr!("Rogner"))),
-            Some(("img:Réduire 50 %", Icon::Resize, tr!("Réduire à 50 %"))),
-            Some(("img:Limiter à 1920 px", Icon::Resize, tr!("Limiter à 1920 px"))),
+            Some(("img:Réduire 50 %", Icon::Resize, tr!("Réduire 50 %"))),
+            Some(("img:Limiter à 1920 px", Icon::Resize, tr!("Max 1920 px"))),
             None,
             Some(("infos", Icon::Shield, tr!("Supprimer GPS et infos…"))),
         ];
         if modifiee {
-            l.extend([None, Some(("undo", Icon::Undo, tr!("Annuler la modification"))), Some(("replace", Icon::Save, tr!("Remplacer l'original")))]);
+            l.extend([None, Some(("undo", Icon::Undo, tr!("Annuler"))), Some(("replace", Icon::Save, tr!("Remplacer l'original")))]);
         }
         for x in l {
             match x {
@@ -764,7 +764,7 @@ impl App {
         let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 48.0), Sense::hover());
         let rb = Rect::from_min_size(r.min + vec2(8.0, 6.0), vec2(r.width() - 22.0, 36.0));
         let lab = if plage { tr!("Extraire {d}", d = duree(b - a)) } else { tr!("Extraire").to_string() };
-        if btn(ui, "extraire", rb, Genre::Principal, false, false, &lab, Some(Icon::Scissors), tr!("À côté du fichier, sans l'écraser (Ctrl+S)"), &p).clicked() {
+        if btn(ui, "extraire", rb, Genre::Principal, false, false, &lab, Some(Icon::Scissors), tr!("Enregistrer à côté (Ctrl+S)"), &p).clicked() {
             acts.push(Act::Extract);
         }
         filet(ui, &p);
@@ -774,7 +774,7 @@ impl App {
         let View::Media(m) = &mut self.tabs[self.active].view else { return };
         ui.horizontal(|ui| {
             ui.add_space(8.0);
-            ui.checkbox(&mut m.loop_sel, tr!("Lire l'extrait en boucle"));
+            ui.checkbox(&mut m.loop_sel, tr!("Boucle"));
         });
         ui.add_space(6.0);
         if let Some(pl) = m.p.as_mut() {
@@ -898,7 +898,7 @@ fn onde(ui: &Ui, r: Rect, pk: Option<&[f32]>, pl: &mut Player, sel: &mut (Option
     let (a, b) = (sel.0.unwrap_or(0.0), sel.1.unwrap_or(dur));
     let (xi, xo, xl) = (xt(a), xt(b), xt(pl.time()));
     let Some(pk) = pk.filter(|v| !v.is_empty()) else {
-        texte(ui, r.center(), Align2::CENTER_CENTER, tr!("Analyse de la forme d'onde…"), f(14.0), p.muted);
+        texte(ui, r.center(), Align2::CENTER_CENTER, tr!("Analyse…"), f(14.0), p.muted);
         return;
     };
     let n = (((x1 - x0) / 4.0) as usize).max(1);

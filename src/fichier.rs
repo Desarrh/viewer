@@ -50,17 +50,17 @@ pub fn deplacer(de: &Path, vers: &Path) -> Result<(), String> {
 }
 
 fn deja_pris(p: &Path) -> String {
-    tr!("« {f} » existe déjà dans ce dossier.", f = p.file_name().unwrap_or_default().to_string_lossy())
+    tr!("« {f} » existe déjà.", f = p.file_name().unwrap_or_default().to_string_lossy())
 }
 
 /// Nouveau chemin pour le nom tapé, ou ce qui ne va pas.
 pub fn nouveau_nom(de: &Path, nom: &str) -> Result<PathBuf, String> {
     let nom = nom.trim().trim_end_matches('.');
     if nom.is_empty() {
-        return Err(tr!("Donnez un nom au fichier.").into());
+        return Err(tr!("Nom vide.").into());
     }
     if nom.chars().any(|c| c.is_control() || r#"\/:*?"<>|"#.contains(c)) {
-        return Err(tr!("Interdits dans un nom : {c}", c = r#"\ / : * ? " < > |"#));
+        return Err(tr!("Interdits : {c}", c = r#"\ / : * ? " < > |"#));
     }
     let vers = de.with_file_name(nom);
     if de.to_string_lossy().to_lowercase() != vers.to_string_lossy().to_lowercase() && vers.exists() {
@@ -146,7 +146,7 @@ mod corbeille {
             Some(q) => Ok(q),
             None if p.exists() => Err(match r {
                 Err(e) if e.code() != E_ABORT => e.message(),
-                _ => tr!("pas de Corbeille sur ce disque, rien n'a été supprimé").into(),
+                _ => tr!("pas de corbeille sur ce disque").into(),
             }),
             None => Ok(PathBuf::new()), // à la Corbeille, mais sa place n'est pas connue : pas d'annulation
         }

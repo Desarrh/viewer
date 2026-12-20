@@ -316,7 +316,7 @@ pub fn run(src: &Source, t: Target, o: &Opts, progress: &dyn Fn(f32)) -> Result<
                 None if src.kind == Kind::Pdf => {
                     let pages = crate::pdf::page_texts(&path)?;
                     if pages.iter().all(|p| p.trim().is_empty()) {
-                        return Err(tr!("aucun texte dans ce PDF (document scanné ?)").into());
+                        return Err(tr!("pas de texte (scan ?)").into());
                     }
                     pages.iter().enumerate().map(|(i, t)| format!("--- Page {} ---\n{t}\n", i + 1)).collect::<Vec<_>>().join("\n")
                 }
@@ -392,7 +392,7 @@ pub fn save_raster(img: &image::RgbaImage, p: &Path, t: Target, o: &Opts) -> Res
     use image::ImageFormat as F;
     let e = |e: image::ImageError| e.to_string();
     if t == Target::Webp && img.width().max(img.height()) > 16_383 {
-        return Err(tr!("WebP : 16 383 px de côté au plus (réduisez l'image d'abord)").into());
+        return Err(tr!("WebP : 16 383 px max").into());
     }
     match t {
         Target::Jpg => {

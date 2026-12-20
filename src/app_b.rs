@@ -188,7 +188,7 @@ impl App {
                 } else if let Some(pl) = &m.p {
                     texte(ui, ap.left_top() + vec2(0.0, 8.0), Align2::LEFT_TOP, &format!("{}  /  {}", hms(pl.time()), hms(pl.duration)), mono(22.0), p.text);
                 }
-                let marks: Vec<Mark> = m.moments.iter().flatten().map(|x| (x.t, p.live, tr!("Point fort à {t} · +{g} dB   (N suivant · E exporter ±10 s)", t = hms(x.t), g = format!("{:.0}", x.gain)))).collect();
+                let marks: Vec<Mark> = m.moments.iter().flatten().map(|x| (x.t, p.live, tr!("Point fort · {t} · +{g} dB", t = hms(x.t), g = format!("{:.0}", x.gain)))).collect();
                 let wave = kind == Kind::Audio;
                 let strip = if wave { Rect::from_min_max(pos2(ap.left(), ap.top() + 56.0), strip.max) } else { strip };
                 let Some(pl) = m.p.as_mut() else { return };
@@ -226,10 +226,10 @@ impl App {
             }
             View::Zip(z) => super::ui::liste_zip(ui, ap.shrink(8.0), z, p),
             View::Attente(_) => {
-                texte(ui, ap.center(), Align2::CENTER_CENTER, tr!("Ouverture de l'archive…"), f(15.0), p.muted);
+                texte(ui, ap.center(), Align2::CENTER_CENTER, tr!("Ouverture…"), f(15.0), p.muted);
             }
             View::DocxLoading(_) => {
-                texte(ui, ap.center(), Align2::CENTER_CENTER, tr!("Ouverture du document…"), f(15.0), p.muted);
+                texte(ui, ap.center(), Align2::CENTER_CENTER, tr!("Ouverture…"), f(15.0), p.muted);
             }
             View::Text(v) => {
                 let (base, fond) = Self::panneau_texte(&self.hab, ui, ap);
@@ -275,23 +275,23 @@ impl App {
                 if out(ui, &mut ty, "mirv", Icon::FlipV, false, tr!("Miroir vertical"), 14.0).clicked() {
                     acts.push(Act::Edit("Miroir vertical"));
                 }
-                if out(ui, &mut ty, "rogner", Icon::Crop, v.crop, tr!("Rogner (Entrée : appliquer, Échap : annuler)"), 0.0).clicked() {
+                if out(ui, &mut ty, "rogner", Icon::Crop, v.crop, tr!("Rogner (Entrée)"), 0.0).clicked() {
                     v.crop = !v.crop;
                     v.crop_rect = None;
                 }
                 let r = out(ui, &mut ty, "taille", Icon::Resize, false, tr!("Redimensionner"), 14.0);
                 super::ui::menu_taille(&r, acts);
-                if out(ui, &mut ty, "infos", Icon::Shield, false, tr!("Supprimer les infos (GPS, appareil, date)…"), 14.0).clicked() {
+                if out(ui, &mut ty, "infos", Icon::Shield, false, tr!("Supprimer GPS et infos…"), 14.0).clicked() {
                     acts.push(Act::Infos);
                 }
                 if !v.history.is_empty() {
                     if out(ui, &mut ty, "annuler", Icon::Undo, false, tr!("Annuler (Ctrl+Z)"), 0.0).clicked() {
                         acts.push(Act::Undo);
                     }
-                    if out(ui, &mut ty, "copie", Icon::Save, false, tr!("Enregistrer une copie (Ctrl+S) · les métadonnées (EXIF, GPS) sont retirées"), 0.0).clicked() {
+                    if out(ui, &mut ty, "copie", Icon::Save, false, tr!("Copie sans GPS ni infos (Ctrl+S)"), 0.0).clicked() {
                         acts.push(Act::Save(false));
                     }
-                    if out(ui, &mut ty, "remplacer", Icon::Copy, false, tr!("Remplacer l'original (Ctrl+Maj+S) · gardé 30 jours dans Documents › Viewer › Sauvegardes"), 0.0).clicked() {
+                    if out(ui, &mut ty, "remplacer", Icon::Copy, false, tr!("Remplacer l'original (Ctrl+Maj+S) · sauvegarde 30 jours"), 0.0).clicked() {
                         acts.push(Act::Save(true));
                     }
                 }
@@ -316,7 +316,7 @@ impl App {
                         && let Some(pl) = m.p.as_mut() {
                             pl.step(true);
                         }
-                    if out(ui, &mut ty, "cap", Icon::Camera, false, tr!("Capturer l'image (C) · PNG + presse-papiers"), 14.0).clicked() {
+                    if out(ui, &mut ty, "cap", Icon::Camera, false, tr!("Capturer l'image (C)"), 14.0).clicked() {
                         acts.push(Act::Capture);
                     }
                     if out(ui, &mut ty, "st", Icon::Subs, m.subs.is_some() && m.subs_on, tr!("Sous-titres (V)"), 0.0).clicked() {
@@ -326,7 +326,7 @@ impl App {
                         acts.push(Act::LoadSubs);
                     }
                 }
-                let info = if m.loop_sel { tr!("Boucle sur la sélection : activée") } else { tr!("Boucle sur la sélection : désactivée") };
+                let info = if m.loop_sel { tr!("Boucle : oui") } else { tr!("Boucle : non") };
                 if out(ui, &mut ty, "boucle", Icon::Loop, m.loop_sel, info, 0.0).clicked() {
                     m.loop_sel = !m.loop_sel;
                 }
@@ -336,7 +336,7 @@ impl App {
                     v.find_open = !v.find_open;
                     v.focus_find = v.find_open;
                 }
-                if out(ui, &mut ty, "copiep", Icon::Copy, false, &tr!("Copier le texte de la page {p}", p = v.page + 1), 14.0).clicked() {
+                if out(ui, &mut ty, "copiep", Icon::Copy, false, &tr!("Copier la page {p}", p = v.page + 1), 14.0).clicked() {
                     v.copy_page = Some(v.page);
                 }
                 if out(ui, &mut ty, "zplus", Icon::Plus, false, tr!("Zoom + (+)"), 0.0).clicked() {
@@ -348,7 +348,7 @@ impl App {
             }
             View::Text(v) => {
                 let dirty = v.text != v.saved && !v.truncated;
-                if dirty && out(ui, &mut ty, "enreg", Icon::Save, false, tr!("Enregistrer (Ctrl+S) · l'original est gardé 30 jours dans Documents › Viewer › Sauvegardes"), 0.0).clicked() {
+                if dirty && out(ui, &mut ty, "enreg", Icon::Save, false, tr!("Enregistrer (Ctrl+S) · sauvegarde 30 jours"), 0.0).clicked() {
                     acts.push(Act::Save(true));
                 }
                 if dirty && out(ui, &mut ty, "copie", Icon::Copy, false, tr!("Enregistrer une copie (Ctrl+Maj+S)"), 0.0).clicked() {
@@ -364,7 +364,7 @@ impl App {
             View::Docx(_) | View::DocxLoading(_) | View::Zip(_) | View::Cbz(_) | View::Attente(_) | View::Error(_) => {}
         }
         let r = Rect::from_min_size(pos2(tx, ap.bottom() - 34.0), vec2(34.0, 34.0));
-        if r.top() > ty && btn(ui, "regarder", r, Genre::Icone, false, false, "", Some(Icon::Eye), tr!("Regarder (T ou Échap)"), p).clicked() {
+        if r.top() > ty && btn(ui, "regarder", r, Genre::Icone, false, false, "", Some(Icon::Eye), tr!("Fermer (Échap)"), p).clicked() {
             acts.push(Act::Table(false));
         }
     }
@@ -460,7 +460,7 @@ impl App {
                             }
                         });
                         if v.truncated {
-                            ui.label(RichText::new(tr!("Tronqué à 8 Mo : lecture seule.")).color(p.del));
+                            ui.label(RichText::new(tr!("8 premiers Mo, lecture seule")).color(p.del));
                         }
                     });
                     y += 30.0 + if v.truncated { 20.0 } else { 0.0 };
@@ -536,18 +536,18 @@ impl App {
         let w2 = 150.0;
         if kind == Kind::Video {
             let r1 = Rect::from_min_size(pos2(cx1 - 112.0, y - 4.0), vec2(112.0, 34.0));
-            if btn(ui, "couper", r1, Genre::Principal, false, false, tr!("Couper"), Some(Icon::Scissors), tr!("Coupe rapide, sans réencodage : instantanée, qualité intacte ; démarre sur l'image clé la plus proche"), p).clicked() {
+            if btn(ui, "couper", r1, Genre::Principal, false, false, tr!("Couper"), Some(Icon::Scissors), tr!("Rapide, qualité intacte ; début approché"), p).clicked() {
                 acts.push(Act::Extrait(Extrait::Copie));
                 acts.push(Act::Extract);
             }
             let r2 = Rect::from_min_size(pos2(r1.left() - w2 - 8.0, y - 4.0), vec2(w2, 34.0));
-            if btn(ui, "precis", r2, Genre::Secondaire, false, false, tr!("À l'image près"), None, tr!("Coupe exacte, réencodée en H.264 (plus long)"), p).clicked() {
+            if btn(ui, "precis", r2, Genre::Secondaire, false, false, tr!("À l'image près"), None, tr!("Précis, plus lent"), p).clicked() {
                 acts.push(Act::Extrait(Extrait::Precis));
                 acts.push(Act::Extract);
             }
         } else {
             let r1 = Rect::from_min_size(pos2(cx1 - 116.0, y - 4.0), vec2(116.0, 34.0));
-            let info = if ext == "mp3" { tr!("Extrait MP3, sans réencodage") } else { tr!("Extrait en WAV") };
+            let info = if ext == "mp3" { tr!("Extrait MP3") } else { tr!("Extrait en WAV") };
             if btn(ui, "extraire", r1, Genre::Principal, false, false, tr!("Extraire"), Some(Icon::Scissors), info, p).clicked() {
                 acts.push(Act::Extrait(Extrait::Copie));
                 acts.push(Act::Extract);
@@ -599,7 +599,7 @@ impl App {
             texte(ui, pos2(cx, y), Align2::LEFT_TOP, tr!("Convertir"), fb(15.0), p.text);
         }
         if targets.is_empty() {
-            texte(ui, pos2(cx, y + 34.0), Align2::LEFT_TOP, tr!("Aucune conversion pour ce type de fichier."), f(13.0), p.muted);
+            texte(ui, pos2(cx, y + 34.0), Align2::LEFT_TOP, tr!("Aucune conversion."), f(13.0), p.muted);
             return;
         }
         if self.target.is_none_or(|x| !targets.contains(&x)) {
@@ -712,7 +712,7 @@ impl App {
         if matches!(k, Kind::Audio | Kind::Video) && matches!(tg, Target::Mp3 | Target::Wav | Target::Gif | Target::Mp4) {
             let txt = match (range, tg) {
                 (Some((a, b)), _) => tr!("Sélection : {a} → {b}", a = hms(a), b = hms(b)),
-                (None, Target::Gif) => tr!("5 s à partir de la position actuelle").into(),
+                (None, Target::Gif) => tr!("5 s à partir d'ici").into(),
                 (None, _) => tr!("Fichier entier").into(),
             };
             texte(ui, pos2(cx, y), Align2::LEFT_TOP, &txt, f(12.5), p.muted);
@@ -720,7 +720,7 @@ impl App {
         // boutons
         let busy = self.job.is_some();
         let rb = Rect::from_min_size(pos2(cx1 - 128.0, cv.bottom() - 52.0), vec2(128.0, 36.0));
-        if btn(ui, "convertir", rb, Genre::Principal, false, false, tr!("Convertir"), Some(Icon::Convert), &tr!("Convertir en {f} (à côté de l'original, sans l'écraser)", f = tg.label()), p).clicked() && !busy {
+        if btn(ui, "convertir", rb, Genre::Principal, false, false, tr!("Convertir"), Some(Icon::Convert), &tr!("Convertir en {f}", f = tg.label()), p).clicked() && !busy {
             acts.push(Act::Convert);
         }
         let same = self.same_kind().len();
@@ -729,7 +729,7 @@ impl App {
             let lab = tr!("Les {n}", n = same);
             let w = ui.painter().layout_no_wrap(lab.clone(), f(14.0), p.text).size().x + 48.0;
             let rl = Rect::from_min_size(pos2(rb.left() - w - 8.0, rb.top()), vec2(w, 36.0));
-            let info = if tg == Target::Pdf && k == Kind::Image { tr!("Prendre les {c} images ouvertes (ordre des onglets)", c = same) } else { tr!("Appliquer aux {c} onglets « {k} »", c = same, k = kind::label(k).to_lowercase()) };
+            let info = if tg == Target::Pdf && k == Kind::Image { tr!("Les {c} images ouvertes", c = same) } else { tr!("Les {c} onglets « {k} »", c = same, k = kind::label(k).to_lowercase()) };
             if btn(ui, "lot", rl, Genre::Secondaire, self.batch, false, &lab, Some(Icon::Grid), &info, p).clicked() {
                 acts.push(Act::Batch);
             }
@@ -750,7 +750,7 @@ impl App {
                 let resp = ui.interact(rr, egui::Id::unique("resultat"), Sense::click_and_drag());
                 icone(ui, pos2(rr.left() + 8.0, rr.center().y), 16.0, Icon::Drag, p.add);
                 texte_max(ui, pos2(rr.left() + 24.0, rr.center().y), Align2::LEFT_CENTER, &lab, f(13.0), if resp.hovered() { p.text } else { p.muted }, rr.width() - 28.0);
-                let resp = resp.on_hover_text(tr!("Glissez vers l'Explorateur, Discord, un mail… — clic : ouvrir ici"));
+                let resp = resp.on_hover_text(tr!("Glisser ailleurs · clic : ouvrir"));
                 if resp.drag_started() {
                     acts.push(Act::DragOut);
                 } else if resp.clicked() && o.is_file() && kind::supported(&o) {
@@ -899,7 +899,7 @@ pub(super) fn trim_strip(ui: &mut Ui, r: Rect, pl: &mut Player, sel: &mut (Optio
             }
         }
         Strip::Wave(None) => {
-            painter.text(inner.center(), Align2::CENTER_CENTER, tr!("Analyse de la forme d'onde…"), f(13.0), p.muted);
+            painter.text(inner.center(), Align2::CENTER_CENTER, tr!("Analyse…"), f(13.0), p.muted);
         }
     }
     let (xa, xb) = (x_of(a), x_of(b));

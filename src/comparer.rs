@@ -35,14 +35,14 @@ impl App {
         }
         let Some(t) = self.tabs.get(self.active) else { return };
         if t.kind != Kind::Image {
-            self.toasts.info(tr!("Ouvrez d'abord une image."));
+            self.toasts.info(tr!("Ouvrez une image."));
             return;
         }
         let (id, path) = (t.id, t.path.clone());
         let n = self.tabs.len();
         let onglet = (1..n).map(|d| &self.tabs[(self.active + d) % n]).find(|t| t.kind == Kind::Image && t.path != path).map(|t| t.path.clone());
         let Some(autre) = onglet.or_else(|| self.image_voisine(&path, &path, 1)) else {
-            self.toasts.info(tr!("Pas d'autre image dans ce dossier."));
+            self.toasts.info(tr!("Pas d'autre image ici."));
             return;
         };
         self.set_table(false);
@@ -200,7 +200,7 @@ impl App {
             self.hab.marquer(ui.ctx(), n.union(l).expand2(vec2(12.0, 7.0)), 10.0);
         }
         self.hab.marquer(ui.ctx(), rf.expand(4.0), 10.0);
-        if btn(ui, "cmp-fermer", rf, Genre::Icone, false, inv, "", Some(Icon::Close), tr!("Quitter la comparaison (Échap)"), &p).clicked() {
+        if btn(ui, "cmp-fermer", rf, Genre::Icone, false, inv, "", Some(Icon::Close), tr!("Fermer (Échap)"), &p).clicked() {
             acts.push(Act::Comparer);
         }
         // en bas : zoom au milieu, image de droite à droite
@@ -212,7 +212,7 @@ impl App {
         if btn(ui, "cmp-moins", rm, Genre::Icone, false, inv, "−", None, tr!("Dézoomer (−)"), &p).clicked() {
             acts.push(Act::ComparerZoom(Some(0.8)));
         }
-        if btn(ui, "cmp-zoom", rz, Genre::Secondaire, false, inv, &tr!("{p} %", p = format!("{pourcent:.0}")), None, tr!("Zoom de l'image de gauche · clic : images entières (0)"), &p).clicked() {
+        if btn(ui, "cmp-zoom", rz, Genre::Secondaire, false, inv, &tr!("{p} %", p = format!("{pourcent:.0}")), None, tr!("Ajuster (0)"), &p).clicked() {
             acts.push(Act::ComparerZoom(None));
         }
         if btn(ui, "cmp-plus", rp, Genre::Icone, false, inv, "+", None, tr!("Zoomer (+)"), &p).clicked() {
@@ -221,10 +221,10 @@ impl App {
         let rs = Rect::from_min_size(pos2(ec.right() - m - 36.0, y), vec2(36.0, 36.0));
         let ra = rs.translate(vec2(-42.0, 0.0));
         self.hab.marquer(ui.ctx(), ra.union(rs).expand(6.0), 10.0);
-        if btn(ui, "cmp-prec", ra, Genre::Icone, false, inv, "", Some(Icon::ArrowLeft), tr!("Image précédente à droite (←)"), &p).clicked() {
+        if btn(ui, "cmp-prec", ra, Genre::Icone, false, inv, "", Some(Icon::ArrowLeft), tr!("Image précédente (←)"), &p).clicked() {
             acts.push(Act::ComparerVoisine(-1));
         }
-        if btn(ui, "cmp-suiv", rs, Genre::Icone, false, inv, "", Some(Icon::ArrowRight), tr!("Image suivante à droite (→)"), &p).clicked() {
+        if btn(ui, "cmp-suiv", rs, Genre::Icone, false, inv, "", Some(Icon::ArrowRight), tr!("Image suivante (→)"), &p).clicked() {
             acts.push(Act::ComparerVoisine(1));
         }
     }

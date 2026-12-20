@@ -311,7 +311,7 @@ pub fn show(ui: &mut Ui, text: &mut String, lang: &str, wrap: &mut bool, st: &mu
                 }
             }
             ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                if icons::button(ui, Icon::ListView, 28.0, choisi(*wrap), tr!("Retour à la ligne automatique")).clicked() {
+                if icons::button(ui, Icon::ListView, 28.0, choisi(*wrap), tr!("Retour à la ligne")).clicked() {
                     *wrap = !*wrap;
                 }
                 if st.goto_open {
@@ -493,8 +493,8 @@ fn mode_md(ui: &mut Ui, st: &mut EditState, p: &Palette, read_only: bool) {
     }
     ui.label(RichText::new(tr!("Ctrl+E")).size(11.5).color(p.muted));
     if st.disk_changed {
-        ui.label(RichText::new(tr!("⚠ Le fichier a changé sur le disque")).size(12.5).color(p.live));
-        if ui.add(egui::Button::new(RichText::new(tr!("Recharger")).size(12.5))).on_hover_text(tr!("Relit le fichier ; vos modifications non enregistrées sont perdues")).clicked() {
+        ui.label(RichText::new(tr!("⚠ Fichier modifié ailleurs")).size(12.5).color(p.live));
+        if ui.add(egui::Button::new(RichText::new(tr!("Recharger")).size(12.5))).on_hover_text(tr!("Vos modifications seront perdues")).clicked() {
             st.reload = true;
         }
     }

@@ -488,7 +488,7 @@ fn inline_row(ui: &mut Ui, o: &[Inl], size: f32, bold: bool, wrap: bool, cx: &mu
                     }
                     None => {
                         let remote = cx.base.is_none_or(|b| local_path(b, src).is_none());
-                        let t = if remote { tr!("🖼 {alt} (image distante, non chargée)", alt = alt) } else { tr!("🖼 {alt} (image introuvable)", alt = alt) };
+                        let t = if remote { tr!("🖼 {alt} (en ligne)", alt = alt) } else { tr!("🖼 {alt} (introuvable)", alt = alt) };
                         ui.label(RichText::new(t).italics().size(size * 0.9).color(cx.p.muted));
                     }
                 },

@@ -65,7 +65,7 @@ impl App {
             return;
         }
         if t.dirty() {
-            self.say(tr!("Enregistrez d'abord vos modifications."), true);
+            self.say(tr!("Enregistrez d'abord."), true);
             return;
         }
         let path = t.path.clone();
@@ -148,12 +148,12 @@ impl App {
             (Op::Supprimer { origine, .. }, Ok(corbeille)) => {
                 let place = !corbeille.as_os_str().is_empty();
                 let f = nom(&origine);
-                self.say(if place { tr!("« {f} » est à la corbeille · Ctrl+Z pour annuler", f = f) } else { tr!("« {f} » est à la corbeille", f = f) }, false);
+                self.say(if place { tr!("« {f} » à la corbeille · Ctrl+Z : annuler", f = f) } else { tr!("« {f} » à la corbeille", f = f) }, false);
                 self.annulable = place.then_some(Op::Supprimer { origine, corbeille });
             }
-            (Op::Supprimer { origine, .. }, Err(e)) => self.say(tr!("« {f} » n'a pas été supprimé : {e}", f = nom(&origine), e = e), true),
+            (Op::Supprimer { origine, .. }, Err(e)) => self.say(tr!("« {f} » non supprimé : {e}", f = nom(&origine), e = e), true),
             (Op::Restaurer { origine }, Ok(_)) => {
-                self.say(tr!("« {f} » est revenu à sa place", f = nom(&origine)), false);
+                self.say(tr!("« {f} » restauré", f = nom(&origine)), false);
                 // il reprend l'onglet du fichier suivant, sauf si celui-ci a été modifié ou est ailleurs
                 if self.tabs.get(self.active).is_some_and(|t| !t.dirty() && t.path.parent() == origine.parent()) {
                     let tab = self.load(ctx, origine, true);
@@ -162,7 +162,7 @@ impl App {
                     self.open_paths(ctx, vec![origine]);
                 }
             }
-            (Op::Restaurer { origine }, Err(e)) => self.say(tr!("« {f} » n'a pas pu être remis à sa place : {e}", f = nom(&origine), e = e), true),
+            (Op::Restaurer { origine }, Err(e)) => self.say(tr!("« {f} » non restauré : {e}", f = nom(&origine), e = e), true),
             (Op::Renommer { de, vers, lecture }, r) => self.apres_renommage(ctx, de, vers, lecture, r.err()),
         }
     }
@@ -195,10 +195,10 @@ impl App {
         }
         match err {
             None => {
-                self.say(tr!("Renommé en « {f} » · Ctrl+Z pour annuler", f = nom(&vers)), false);
+                self.say(tr!("Renommé · Ctrl+Z : annuler", f = nom(&vers)), false);
                 self.annulable = Some(Op::Renommer { de, vers, lecture });
             }
-            Some(e) => self.say(tr!("« {f} » n'a pas été renommé : {e}", f = nom(&de), e = e), true),
+            Some(e) => self.say(tr!("« {f} » non renommé : {e}", f = nom(&de), e = e), true),
         }
     }
 
@@ -210,7 +210,7 @@ impl App {
         let mut valider = false;
         let m = socle::ui::modal(ctx, "renommer", &p, 460.0, ctx.content_rect().height() * 0.3, |ui| {
             ui.add_space(4.0);
-            ui.label(RichText::new(tr!("Renommer le fichier")).font(FontId::new(theme::taille::TITRE, theme::bold())).color(p.text));
+            ui.label(RichText::new(tr!("Renommer")).font(FontId::new(theme::taille::TITRE, theme::bold())).color(p.text));
             ui.add_space(8.0);
             // une fois le focus pris (image suivante) : egui réduit à un curseur la sélection d'un
             // champ qui ne l'a pas

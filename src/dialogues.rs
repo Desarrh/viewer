@@ -36,14 +36,14 @@ fn nom(p: &Path) -> String {
 /// Libellé lisible d'un élément « autre » de `meta::Found`.
 fn autre(k: &str) -> String {
     match k {
-        "xmp" => tr!("XMP (données ajoutées par des logiciels)"),
-        "iptc" => tr!("IPTC (légende, mots-clés, crédits)"),
+        "xmp" => tr!("XMP (logiciels)"),
+        "iptc" => tr!("IPTC (légende, crédits)"),
         "commentaire" => tr!("commentaires"),
-        "miniature" => tr!("miniature intégrée"),
-        "fabricant" => tr!("données propres au fabricant"),
-        "texte" => tr!("textes intégrés (descriptions, paramètres…)"),
-        "secondaires" => tr!("images secondaires (aperçus, cartes de profondeur)"),
-        "apres" => tr!("données cachées après l'image"),
+        "miniature" => tr!("miniature"),
+        "fabricant" => tr!("données du fabricant"),
+        "texte" => tr!("textes intégrés"),
+        "secondaires" => tr!("images secondaires"),
+        "apres" => tr!("données après l'image"),
         _ => k,
     }
     .to_string()
@@ -54,7 +54,7 @@ impl App {
     pub(super) fn ouvrir_infos(&mut self) {
         let Some(t) = self.tabs.get(self.active) else { return };
         if t.kind != Kind::Image {
-            self.toasts.info(tr!("Ouvrez d'abord une image."));
+            self.toasts.info(tr!("Ouvrez une image."));
             return;
         }
         let paths: Vec<PathBuf> = if self.batch && self.table { self.same_kind().into_iter().map(|i| self.tabs[i].path.clone()).collect() } else { vec![t.path.clone()] };
@@ -138,10 +138,10 @@ impl App {
             let peut = d.items.iter().any(|(_, f)| f.as_ref().is_ok_and(|f| !f.is_empty()));
             let m = socle::ui::modal(ctx, "infos", &p, 580.0, 70.0, |ui| {
                 ui.spacing_mut().item_spacing.y = 6.0;
-                ui.label(RichText::new(tr!("Supprimer les infos cachées")).size(20.0).family(FontFamily::Name("bold".into())).color(p.text));
+                ui.label(RichText::new(tr!("Supprimer GPS et infos")).size(20.0).family(FontFamily::Name("bold".into())).color(p.text));
                 match &d.resultats {
                     None => {
-                        ui.label(RichText::new(tr!("Voici ce que contiennent les images et ce qui sera retiré :")).color(p.muted));
+                        ui.label(RichText::new(tr!("Sera retiré :")).color(p.muted));
                         egui::ScrollArea::vertical().max_height(330.0).auto_shrink([true, true]).show(ui, |ui| {
                             for (path, f) in d.items.iter().take(30) {
                                 ui.add_space(4.0);
@@ -151,14 +151,14 @@ impl App {
                                         ui.label(RichText::new(format!("⚠ {e}")).color(p.muted));
                                     }
                                     Ok(f) if f.is_empty() => {
-                                        ui.label(RichText::new(tr!("Aucune info cachée : rien à supprimer.")).color(p.muted));
+                                        ui.label(RichText::new(tr!("Rien à supprimer.")).color(p.muted));
                                     }
                                     Ok(f) => {
                                         if let Some(g) = &f.gps {
                                             // la position est ce qui compte le plus : bien visible
-                                            ui.label(RichText::new(tr!("⚠ Position GPS : {g}", g = g)).strong().size(15.0).color(warn));
+                                            ui.label(RichText::new(tr!("⚠ GPS : {g}", g = g)).strong().size(15.0).color(warn));
                                         }
-                                        for (cle, v) in [(tr!("Appareil"), &f.camera), (tr!("Date"), &f.date), (tr!("Logiciel"), &f.software), (tr!("Auteur, propriétaire"), &f.author)] {
+                                        for (cle, v) in [(tr!("Appareil"), &f.camera), (tr!("Date"), &f.date), (tr!("Logiciel"), &f.software), (tr!("Auteur"), &f.author)] {
                                             if let Some(v) = v {
                                                 ui.label(RichText::new(format!("{cle} : {v}")).color(p.text));
                                             }
@@ -174,11 +174,11 @@ impl App {
                             }
                         });
                         ui.add_space(4.0);
-                        ui.label(RichText::new(tr!("Les pixels ne sont pas recompressés. L'orientation et le profil de couleur sont conservés. JPEG, PNG et WebP seulement.")).size(12.5).color(p.muted));
-                        ui.checkbox(&mut d.remplacer, tr!("Remplacer l'original (une sauvegarde est gardée 30 jours)"));
+                        ui.label(RichText::new(tr!("Qualité intacte. JPEG, PNG et WebP.")).size(12.5).color(p.muted));
+                        ui.checkbox(&mut d.remplacer, tr!("Remplacer l'original (sauvegarde 30 jours)"));
                         ui.add_space(4.0);
                         ui.horizontal(|ui| {
-                            let b = egui::Button::new(RichText::new(if d.remplacer { tr!("Supprimer les infos et remplacer") } else { tr!("Supprimer les infos (copie à côté)") }).color(p.on_accent).strong()).fill(p.accent);
+                            let b = egui::Button::new(RichText::new(if d.remplacer { tr!("Supprimer et remplacer") } else { tr!("Supprimer (copie)") }).color(p.on_accent).strong()).fill(p.accent);
                             if ui.add_enabled(peut, b).clicked() {
                                 lancer = true;
                             }
@@ -188,10 +188,10 @@ impl App {
                         for (path, r) in res.iter().take(30) {
                             match r {
                                 Ok(done) => match &done.out {
-                                    Some(o) if o == path => ui.label(RichText::new(format!("✓ {}", tr!("{f} : infos supprimées (original remplacé)", f = nom(path)))).color(p.text)),
+                                    Some(o) if o == path => ui.label(RichText::new(format!("✓ {}", tr!("{f} : remplacé", f = nom(path)))).color(p.text)),
                                     Some(o) => {
                                         explorer.get_or_insert(o.clone());
-                                        ui.label(RichText::new(format!("✓ {}", tr!("{f} : infos supprimées → {o}", f = nom(path), o = nom(o)))).color(p.text))
+                                        ui.label(RichText::new(format!("✓ {}", tr!("{f} → {o}", f = nom(path), o = nom(o)))).color(p.text))
                                     }
                                     None => ui.label(RichText::new(tr!("{f} : rien à supprimer", f = nom(path))).color(p.muted)),
                                 },
@@ -200,12 +200,12 @@ impl App {
                         }
                         ui.add_space(6.0);
                         if let Some(o) = &explorer
-                            && ui.button(tr!("Afficher dans l'Explorateur")).clicked() {
+                            && ui.button(tr!("Voir dans le dossier")).clicked() {
                                 crate::fichier::montrer(o);
                             }
                     }
                 }
-                if ui.button(if d.resultats.is_some() { tr!("Fermer") } else { tr!("Abandonner") }).clicked() {
+                if ui.button(tr!("Fermer")).clicked() {
                     d.items.clear();
                 }
             });
@@ -249,7 +249,7 @@ impl App {
                     }
                     ui.label(RichText::new(tr!("Sortie : {d}", d = b.racine.display())).size(12.5).color(p.muted));
                     ui.horizontal(|ui| {
-                        if b.racine.is_dir() && ui.button(tr!("Afficher le dossier")).clicked() && !crate::discret() {
+                        if b.racine.is_dir() && ui.button(tr!("Ouvrir le dossier")).clicked() && !crate::discret() {
                             let _ = winx::programme("explorer.exe").arg(&b.racine).spawn();
                         }
                         if ui.button(tr!("Fermer")).clicked() {
@@ -260,14 +260,14 @@ impl App {
                     let (fait, total) = (av.fait.load(Ordering::Relaxed), av.total.load(Ordering::Relaxed));
                     let f = if total == 0 { 0.0 } else { fait as f32 / total as f32 };
                     ui.add(egui::ProgressBar::new(f).fill(p.accent).text(format!("{fait} / {total}")));
-                    ui.label(RichText::new(tr!("Un fichier en cours (une vidéo peut être longue) ne s'interrompt qu'une fois terminé.")).size(12.5).color(p.muted));
-                    if ui.button(tr!("Annuler la conversion")).clicked() {
+                    ui.label(RichText::new(tr!("S'arrête après le fichier en cours.")).size(12.5).color(p.muted));
+                    if ui.button(tr!("Arrêter")).clicked() {
                         av.annuler.store(true, Ordering::Relaxed);
                     }
                 } else if d.formats.is_empty() {
                     ui.add_space(4.0);
-                    ui.label(RichText::new(tr!("Rien à convertir dans ce dossier.")).color(p.muted));
-                    if ui.checkbox(&mut d.recursif, tr!("Inclure les sous-dossiers")).changed() {
+                    ui.label(RichText::new(tr!("Rien à convertir ici.")).color(p.muted));
+                    if ui.checkbox(&mut d.recursif, tr!("Sous-dossiers")).changed() {
                         relister = true;
                     }
                     if ui.button(tr!("Fermer")).clicked() {
@@ -275,7 +275,7 @@ impl App {
                     }
                 } else {
                     ui.label(RichText::new(tr!("{n} fichier reconnu|{n} fichiers reconnus", n = d.liste.fichiers.len())).color(p.text));
-                    if ui.checkbox(&mut d.recursif, tr!("Inclure les sous-dossiers (la structure est conservée)")).changed() {
+                    if ui.checkbox(&mut d.recursif, tr!("Sous-dossiers")).changed() {
                         relister = true;
                     }
                     ui.add_space(2.0);
@@ -289,14 +289,14 @@ impl App {
                         ui.label(RichText::new(tr!("{n} fichier sera converti|{n} fichiers seront convertis", n = *n)).color(p.text));
                         ui.label(RichText::new(tr!("Sortie : {d}", d = lot::dossier_sortie(&d.dir, *t).display())).size(12.5).color(p.muted));
                     }
-                    ui.label(RichText::new(tr!("Les originaux ne sont pas touchés et rien n'est écrasé.")).size(12.5).color(p.muted));
+                    ui.label(RichText::new(tr!("Les originaux restent intacts.")).size(12.5).color(p.muted));
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {
                         let b = egui::Button::new(RichText::new(tr!("Convertir")).color(p.on_accent).strong()).fill(p.accent);
                         if ui.add(b).clicked() {
                             lancer = true;
                         }
-                        if ui.button(tr!("Abandonner")).clicked() {
+                        if ui.button(tr!("Fermer")).clicked() {
                             fermer = true;
                         }
                     });

@@ -120,7 +120,7 @@ pub fn encode(text: &str, enc: Enc, eol: Eol) -> Result<Vec<u8>, String> {
         Enc::Cp1252 => {
             let mut v = Vec::with_capacity(s.len());
             for c in s.chars() {
-                v.push(cp1252_byte(c).ok_or_else(|| socle::tr!("« {c} » n'existe pas en Windows-1252 : supprimez ou remplacez ce caractère, puis enregistrez", c = c))?);
+                v.push(cp1252_byte(c).ok_or_else(|| socle::tr!("« {c} » impossible en Windows-1252 : retirez ce caractère", c = c))?);
             }
             v
         }

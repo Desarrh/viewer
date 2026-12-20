@@ -242,16 +242,16 @@ pub(super) enum Act {
 pub(super) fn extraits(kind: Kind, ext: &str) -> Vec<(Extrait, String, String)> {
     let mut v = Vec::new();
     if kind == Kind::Video {
-        v.push((Extrait::Copie, "MP4".to_string(), tr!("MP4 : copie rapide, sans réencodage").to_string()));
-        v.push((Extrait::Precis, tr!("MP4 précis").to_string(), tr!("MP4 à l'image près (réencodé)").to_string()));
-        v.push((Extrait::Vers(Target::Gif), "GIF".to_string(), tr!("GIF optimisé").to_string()));
-        v.push((Extrait::Vers(Target::Mp3), "MP3".to_string(), tr!("Son seul, en MP3").to_string()));
+        v.push((Extrait::Copie, "MP4".to_string(), tr!("MP4 rapide").to_string()));
+        v.push((Extrait::Precis, tr!("MP4 précis").to_string(), tr!("MP4 précis, plus lent").to_string()));
+        v.push((Extrait::Vers(Target::Gif), "GIF".to_string(), tr!("GIF animé").to_string()));
+        v.push((Extrait::Vers(Target::Mp3), "MP3".to_string(), tr!("MP3, son seul").to_string()));
     } else {
         if ext == "mp3" {
-            v.push((Extrait::Copie, "MP3".to_string(), tr!("MP3 : copie sans réencodage").to_string()));
+            v.push((Extrait::Copie, "MP3".to_string(), tr!("MP3 rapide").to_string()));
         } else {
             v.push((Extrait::Copie, "WAV".to_string(), "WAV".to_string()));
-            v.push((Extrait::Vers(Target::Mp3), "MP3".to_string(), tr!("MP3 (réencodé)").to_string()));
+            v.push((Extrait::Vers(Target::Mp3), "MP3".to_string(), tr!("MP3 réencodé").to_string()));
         }
         if ext == "mp3" {
             v.push((Extrait::Vers(Target::Wav), "WAV".to_string(), "WAV".to_string()));
@@ -429,7 +429,7 @@ impl App {
                 Act::LoadSubs => {
                     if let Some(p) = winx::open_dialog().into_iter().next()
                         && !self.attach_subs(&p) {
-                            self.say(tr!("Ouvrez d'abord une vidéo"), true);
+                            self.say(tr!("Ouvrez une vidéo"), true);
                         }
                 }
                 Act::CopyPath => self.copier_chemin(ctx),
@@ -475,7 +475,7 @@ impl App {
             return;
         }
         if self.tabs.get(self.active).is_some_and(|t| t.dirty()) {
-            self.say(tr!("Enregistrez d'abord vos modifications."), true);
+            self.say(tr!("Enregistrez d'abord."), true);
             return;
         }
         if self.tabs.is_empty() {
@@ -504,7 +504,7 @@ impl App {
     pub(super) fn extraire(&mut self) {
         let Some(t) = self.tabs.get(self.active) else { return };
         if t.range().is_none() {
-            self.say(tr!("Choisissez d'abord une plage : rapprochez les poignées, ou touches I / O."), true);
+            self.say(tr!("Choisissez un début et une fin (I, O)."), true);
             return;
         }
         let ok = extraits(t.kind, &kind::ext(&t.path)).iter().any(|e| e.0 == self.extrait);
@@ -631,7 +631,7 @@ impl App {
         }
         if openwith {
             match winx::register_open_with() {
-                Ok(n) => self.say(tr!("Inscrit pour {n} extensions : clic droit › Ouvrir avec › Viewer", n = n), false),
+                Ok(n) => self.say(tr!("Ajouté à « Ouvrir avec » ({n} types)", n = n), false),
                 Err(e) => self.say(e, true),
             }
         }
@@ -684,12 +684,12 @@ impl App {
         }
         self.verre(ui, zone, 14.0);
         let rb = Rect::from_min_size(pos2(la.x1 - 128.0, la.y(742.0) - 36.0), vec2(128.0, 36.0));
-        if btn(ui, "accueil-ouvrir", rb, Genre::Principal, false, inv, tr!("Ouvrir"), Some(Icon::Open), tr!("Ouvrir… (Ctrl+O) · ou déposez un fichier"), &p).clicked() {
+        if btn(ui, "accueil-ouvrir", rb, Genre::Principal, false, inv, tr!("Ouvrir"), Some(Icon::Open), tr!("Ouvrir (Ctrl+O)"), &p).clicked() {
             acts.push(Act::OpenDialog);
         }
         let rd = Rect::from_min_size(pos2(rb.left() - 148.0, rb.top()), vec2(140.0, 36.0));
         self.verre(ui, rb.union(rd), 4.0);
-        if btn(ui, "accueil-dossier", rd, Genre::Secondaire, false, inv, tr!("Un dossier"), Some(Icon::Folder), tr!("Convertir tout un dossier (ou déposez-le ici)"), &p).clicked() {
+        if btn(ui, "accueil-dossier", rd, Genre::Secondaire, false, inv, tr!("Un dossier"), Some(Icon::Folder), tr!("Convertir un dossier"), &p).clicked() {
             acts.push(Act::Dossier);
         }
     }
@@ -714,7 +714,7 @@ impl App {
         items.push(("cmd", Icon::Command, tr!("Commandes (Ctrl+K)"), Act::Palette));
         items.push(("ouvrir", Icon::Open, tr!("Ouvrir (Ctrl+O)"), Act::OpenDialog));
         if fichier {
-            items.push(("table", Icon::Crop, tr!("Retoucher, convertir (T)"), Act::Table(true)));
+            items.push(("table", Icon::Crop, tr!("Atelier (T)"), Act::Table(true)));
         }
         for (id, ic, info, act) in items {
             let r = Rect::from_min_size(pos2(bx - 32.0, y), vec2(32.0, 32.0));
@@ -781,7 +781,7 @@ pub(super) fn papier(teinte: u8) -> Color32 {
 /// Sommaire d'un PDF : titres en retrait selon leur niveau, celui de la page lue en accent.
 pub(super) fn sommaire(ui: &mut Ui, r: Rect, v: &mut PdfV, p: &Palette) {
     let Some(s) = &v.som else {
-        texte(ui, r.left_top() + vec2(0.0, 6.0), Align2::LEFT_TOP, tr!("Lecture du sommaire…"), f(13.0), p.muted);
+        texte(ui, r.left_top() + vec2(0.0, 6.0), Align2::LEFT_TOP, tr!("Lecture…"), f(13.0), p.muted);
         return;
     };
     let fin = v.ligne(v.page).1;
@@ -949,7 +949,7 @@ pub(super) fn glisser(ui: &Ui, id: &str, zone: Rect, x0: f32, x1: f32, pl: &mut 
 pub(super) fn vitesse_volume(ui: &Ui, mut x: f32, ym: f32, pl: &mut Player, inv: bool, p: &Palette) -> f32 {
     let label = format!("{}×", kind::dec(pl.rate.to_string()));
     let rv = Rect::from_min_size(pos2(x, ym - 16.0), vec2(56.0, 32.0));
-    let r = btn(ui, "vitesse", rv, Genre::Secondaire, false, inv, &label, None, tr!("Vitesse : clic pour accélérer, clic droit pour ralentir, double-clic pour 1×"), p);
+    let r = btn(ui, "vitesse", rv, Genre::Secondaire, false, inv, &label, None, tr!("Vitesse · clic : +, clic droit : −"), p);
     const RATES: [f64; 7] = [0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 2.0];
     let cur = RATES.iter().position(|v| (pl.rate - v).abs() < 1e-3).unwrap_or(3);
     if r.double_clicked() {
@@ -970,7 +970,7 @@ pub(super) fn volume(ui: &Ui, x: f32, ym: f32, pl: &mut Player, p: &Palette) -> 
     let ri = Rect::from_center_size(pos2(x + 8.0, ym), vec2(26.0, 26.0));
     let ri_resp = ui.interact(ri, egui::Id::unique("muet"), Sense::click());
     icone(ui, ri.center(), 18.0, if muted { Icon::Mute } else { Icon::VolumeLevel(lvl) }, if ri_resp.hovered() { p.text } else { p.muted });
-    if ri_resp.on_hover_text(tr!("Couper le son")).clicked() {
+    if ri_resp.on_hover_text(tr!("Muet")).clicked() {
         pl.set_volume(if muted { 1.0 } else { 0.0 });
     }
     let vol = Rect::from_min_size(pos2(x + 26.0, ym - 1.0), vec2(80.0, 2.0));
@@ -987,10 +987,10 @@ pub(super) fn volume(ui: &Ui, x: f32, ym: f32, pl: &mut Player, p: &Palette) -> 
 /// Menu « Redimensionner ».
 pub(super) fn menu_taille(resp: &Response, acts: &mut Vec<Act>) {
     Popup::menu(resp).show(|ui| {
-        if ui.button(tr!("Réduire à 50 %")).clicked() {
+        if ui.button(tr!("Réduire 50 %")).clicked() {
             acts.push(Act::Edit("Réduire 50 %"));
         }
-        if ui.button(tr!("Limiter à 1920 px")).clicked() {
+        if ui.button(tr!("Max 1920 px")).clicked() {
             acts.push(Act::Edit("Limiter à 1920 px"));
         }
     });
@@ -1259,7 +1259,7 @@ pub(super) fn pdf_find(ui: &mut Ui, r: Rect, v: &mut PdfV, p: &Palette, hist: &m
         if let Some(t) = v.texts.as_ref().filter(|_| !v.sac.is_built()) {
             v.sac.index(&t.join("\n"), hist);
         }
-        let ar = v.sac.field(ui, p, egui::Id::unique("pdf_find"), &mut v.find, tr!("Rechercher dans le PDF"), fw, hist);
+        let ar = v.sac.field(ui, p, egui::Id::unique("pdf_find"), &mut v.find, tr!("Rechercher"), fw, hist);
         let rr = ar.response.clone();
         if v.focus_find {
             rr.request_focus();
@@ -1277,8 +1277,8 @@ pub(super) fn pdf_find(ui: &mut Ui, r: Rect, v: &mut PdfV, p: &Palette, hist: &m
             v.focus_find = true;
         }
         let status = match (&v.texts, hits.is_empty()) {
-            (None, _) if v.find_open && !v.find.is_empty() => tr!("extraction du texte…").to_string(),
-            (Some(t), _) if !v.find.is_empty() && t.iter().all(|s| s.trim().is_empty()) => tr!("pas de texte (PDF scanné)").into(),
+            (None, _) if v.find_open && !v.find.is_empty() => tr!("lecture…").to_string(),
+            (Some(t), _) if !v.find.is_empty() && t.iter().all(|s| s.trim().is_empty()) => tr!("pas de texte (scan)").into(),
             (_, true) if !v.find.trim().is_empty() => tr!("aucun résultat").into(),
             (_, true) => String::new(),
             (_, false) => format!("{} / {}", v.find_hit + 1, hits.len()),
@@ -1315,7 +1315,7 @@ pub(super) fn pdf_pages(ui: &mut Ui, area: Rect, v: &mut PdfV, p: &Palette, plei
             return;
         }
     if v.pages == 0 {
-        texte(ui, area.center(), Align2::CENTER_CENTER, tr!("Ouverture du PDF…"), f(15.0), p.muted);
+        texte(ui, area.center(), Align2::CENTER_CENTER, tr!("Ouverture…"), f(15.0), p.muted);
         return;
     }
     let scroll = ui.input(|i| if i.modifiers.ctrl { i.smooth_scroll_delta.y } else { 0.0 });
@@ -1449,7 +1449,7 @@ pub(super) fn docx_page(ui: &mut Ui, area: Rect, blocks: &[Block], p: &Palette) 
                                             ui.add_space(8.0);
                                         }
                                         None => {
-                                            ui.label(RichText::new(tr!("[image dans un format non pris en charge]")).italics().color(Color32::GRAY));
+                                            ui.label(RichText::new(tr!("[image non lisible]")).italics().color(Color32::GRAY));
                                         }
                                     }
                                 }
@@ -1495,7 +1495,7 @@ fn subs_find_bar(ctx: &egui::Context, m: &mut MedV, p: &Palette, hist: &mut socl
         Frame::new().fill(p.popup).stroke(Stroke::new(1.0, p.border)).corner_radius(cr(10.0)).inner_margin(Margin::symmetric(10, 6)).show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
-                let ar = m.sac.field(ui, p, egui::Id::unique("subs_find_field"), &mut m.sfind, tr!("Chercher une phrase dite…"), 280.0, hist);
+                let ar = m.sac.field(ui, p, egui::Id::unique("subs_find_field"), &mut m.sfind, tr!("Rechercher"), 280.0, hist);
                 if m.sfind_focus {
                     ar.response.request_focus();
                     m.sfind_focus = false;
@@ -1508,13 +1508,13 @@ fn subs_find_bar(ctx: &egui::Context, m: &mut MedV, p: &Palette, hist: &mut socl
                     close = true;
                 }
                 let n = m.sfind_hits.len();
-                let label = if m.sfind.trim().is_empty() { String::new() } else if n == 0 { tr!("aucune réplique").into() } else { tr!("{n} réplique|{n} répliques", n = n) };
+                let label = if m.sfind.trim().is_empty() { String::new() } else if n == 0 { tr!("aucun résultat").into() } else { tr!("{n} réplique|{n} répliques", n = n) };
                 ui.label(RichText::new(label).size(12.0).color(if n == 0 && !m.sfind.trim().is_empty() { p.del } else { p.muted }));
                 let lk = icons::Look { fg: p.text, bg: Color32::TRANSPARENT, hover: p.hover_bg, round: false };
-                if icons::button(ui, Icon::StepBack, 28.0, lk, tr!("Réplique précédente (Maj+Entrée)")).clicked() {
+                if icons::button(ui, Icon::StepBack, 28.0, lk, tr!("Précédent (Maj+Entrée)")).clicked() {
                     go = -1;
                 }
-                if icons::button(ui, Icon::StepFwd, 28.0, lk, tr!("Réplique suivante (Entrée)")).clicked() {
+                if icons::button(ui, Icon::StepFwd, 28.0, lk, tr!("Suivant (Entrée)")).clicked() {
                     go = 1;
                 }
                 if icons::button(ui, Icon::Close, 28.0, lk, tr!("Fermer (Échap)")).clicked() {
