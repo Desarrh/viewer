@@ -81,7 +81,7 @@ pub fn montrer(p: &Path) {
     if crate::discret() {
         return;
     }
-    let mut c = std::process::Command::new(files().unwrap_or(Path::new("explorer.exe")));
+    let mut c = crate::winx::programme(files().unwrap_or(Path::new("explorer.exe")));
     let _ = if files().is_some() { c.arg("/select").arg(p).spawn() } else { c.raw_arg(format!("/select,\"{}\"", p.display())).spawn() };
 }
 

@@ -18,13 +18,12 @@ pub fn word_export(src: &Path, out: &Path) -> Result<(), String> {
         if ($n.Count -eq 1) { [Console]::Out.WriteLine('WORD:' + $n[0]); [Console]::Out.Flush() }; \
         $w.Visible=$false; $w.DisplayAlerts=0; \
         try { $d=$w.Documents.Open($env:LU_SRC, $false, $true, $false, 'x'); $d.ExportAsFixedFormat($env:LU_OUT, 17); $d.Close(0) } finally { $w.Quit() }";
-    let mut child = std::process::Command::new("powershell")
+    let mut child = crate::winx::programme("powershell")
         .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", SCRIPT])
         .env("LU_SRC", src)
         .env("LU_OUT", out)
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
-        .creation_flags_no_window()
         .spawn()
         .map_err(|e| e.to_string())?;
     // PID du Word lancé pour nous (pour l'arrêter, lui seulement, en cas de blocage)
@@ -61,16 +60,6 @@ pub fn word_export(src: &Path, out: &Path) -> Result<(), String> {
         }
     };
     if ok && out.exists() { Ok(()) } else { Err("Word indisponible".into()) }
-}
-
-trait NoWindow {
-    fn creation_flags_no_window(&mut self) -> &mut Self;
-}
-impl NoWindow for std::process::Command {
-    fn creation_flags_no_window(&mut self) -> &mut Self {
-        use std::os::windows::process::CommandExt;
-        self.creation_flags(0x0800_0000)
-    }
 }
 
 #[derive(Clone, Copy, PartialEq)]

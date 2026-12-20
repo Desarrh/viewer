@@ -630,7 +630,7 @@ impl ApplicationHandler<UserEvent> for Runner {
                 // Après une vidéo, le pilote graphique reste chargé (≈ 90 Mo que Windows ne rend
                 // pas). On passe la main à une instance de veille neuve et légère, puis on quitte.
                 if let Ok(exe) = std::env::current_exe()
-                    && std::process::Command::new(exe).arg("--apercu-veille").arg(std::process::id().to_string()).spawn().is_ok() {
+                    && winx::programme(exe).arg("--apercu-veille").arg(std::process::id().to_string()).spawn().is_ok() {
                         trace("aperçu recyclé (vidéo vue)");
                         // Fin immédiate, sans démontage (Media Foundation et le pilote mettent 1 à 2 s) :
                         // le verrou d'instance unique est libéré tout de suite pour la relève.
@@ -1153,7 +1153,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let exe = dir.join("Viewer.exe");
         std::fs::copy(std::env::current_exe().unwrap(), &exe).unwrap();
-        let st = std::process::Command::new(&exe).args(["--ignored", "--exact", "tests::essai_maj_interne", "--nocapture"]).status().unwrap();
+        let st = crate::winx::programme(&exe).args(["--ignored", "--exact", "tests::essai_maj_interne", "--nocapture"]).status().unwrap();
         assert!(st.success());
     }
 
