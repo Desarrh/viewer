@@ -2754,3 +2754,56 @@ impl App {
         res
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn attendre(a: &mut App, ctx: &egui::Context, f: impl Fn(&View) -> bool) {
+        for _ in 0..500 {
+            a.tick(ctx);
+            if a.tabs.get(a.active).is_some_and(|t| f(&t.view)) {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("délai dépassé");
+    }
+
+    /// Sans fenêtre : « Enregistrer une copie » de la palette laisse l'original tel quel, et le zoom
+    /// choisi reste d'une image à la suivante (pas quand l'image est ajustée).
+    #[test]
+    fn copie_et_zoom_garde() {
+        let d = std::env::temp_dir().join(format!("viewer-app-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("note.txt"), "avant").unwrap();
+        for n in ["a 1.png", "a 2.png", "a 10.png"] {
+            image::RgbaImage::new(40, 30).save(d.join(n)).unwrap();
+        }
+        let ctx = egui::Context::default();
+        let mut a = App::new(&ctx, Settings::default());
+        a.open_paths(&ctx, vec![d.join("note.txt")]);
+        let View::Text(v) = &mut a.tabs[0].view else { panic!("texte attendu") };
+        v.text = "après".into();
+        a.run_command(&ctx, "savecopy");
+        assert_eq!(std::fs::read_to_string(d.join("note.txt")).unwrap(), "avant", "l'original ne bouge pas");
+        let copie = std::fs::read_dir(&d).unwrap().flatten().find(|e| e.file_name().to_string_lossy().starts_with("note (")).expect("une copie");
+        assert_eq!(std::fs::read_to_string(copie.path()).unwrap(), "après");
+
+        let pleine = |v: &View| matches!(v, View::Image(v) if v.full);
+        let zoom = |a: &App| if let View::Image(v) = &a.tabs[a.active].view { v.zoom } else { panic!("image attendue") };
+        a.open_paths(&ctx, vec![d.join("a 1.png")]);
+        attendre(&mut a, &ctx, pleine);
+        a.neighbour(&ctx, 1);
+        attendre(&mut a, &ctx, pleine);
+        assert_eq!((a.tabs[a.active].name().as_str(), zoom(&a)), ("a 2.png", None));
+        if let View::Image(v) = &mut a.tabs[a.active].view {
+            v.zoom = Some(2.5);
+        }
+        a.neighbour(&ctx, 1);
+        attendre(&mut a, &ctx, pleine);
+        assert_eq!((a.tabs[a.active].name().as_str(), zoom(&a)), ("a 10.png", Some(2.5)));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}

@@ -46,7 +46,7 @@ mod winx;
 /// Automatique avec LECTEUR_SHOT / LECTEUR_SOLO, ou forcé par LECTEUR_DISCRET=1.
 pub fn discret() -> bool {
     static D: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *D.get_or_init(|| ["LECTEUR_SHOT", "LECTEUR_SOLO", "LECTEUR_DISCRET", "SOCLE_TEST"].iter().any(|k| std::env::var_os(k).is_some()))
+    *D.get_or_init(|| cfg!(test) || ["LECTEUR_SHOT", "LECTEUR_SOLO", "LECTEUR_DISCRET", "SOCLE_TEST"].iter().any(|k| std::env::var_os(k).is_some()))
 }
 
 /// Mesure du démarrage (LECTEUR_TRACE=1) : ms depuis le lancement du processus.
