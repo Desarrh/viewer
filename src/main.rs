@@ -216,7 +216,6 @@ impl Runner {
         if let Some(fs) = app.want_fullscreen.take() {
             gfx.window.set_fullscreen(if fs { Some(Fullscreen::Borderless(None)) } else { None });
             app.fullscreen = fs;
-            app.panels = !fs && app.panels;
         }
         if app.title != self.title {
             self.title = app.title.clone();

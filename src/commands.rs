@@ -36,6 +36,7 @@ impl App {
         let sombre = self.hab.sombre();
         v.push(Command::new("table", if self.table { tr!("Regarder (A)") } else { tr!("Retoucher, convertir (B)") }).group(g).keys(self.touche("table")).icon(if self.table { Icon::Eye } else { Icon::Crop }).enabled(has));
         v.push(Command::new("theme", if sombre { tr!("Thème clair") } else { tr!("Thème sombre") }).group(g).icon(if sombre { Icon::Sun } else { Icon::Moon }));
+        v.push(Command::new("volet", tr!("Volet")).group(g).keys(self.touche("volet")).icon(Icon::Panel).enabled(has));
         v.push(Command::new("clean", tr!("Vue épurée / normale")).group(g).keys(self.touche("epuree")).icon(Icon::Clean).enabled(has));
         v.push(Command::new("full", tr!("Plein écran")).group(g).keys(self.touche("plein")).icon(Icon::Fullscreen).enabled(has));
         v.push(Command::new("reglages", tr!("Réglages…")).group(g).icon(Icon::Settings));
@@ -138,8 +139,9 @@ impl App {
             "subs" => self.basculer_sous_titres(),
             "comparer" => self.comparer(),
             "sommaire" => {
+                self.ouvrir_volet(super::sobre::Volet::Pages);
                 if let Some(View::Pdf(v)) = self.tabs.get_mut(self.active).map(|t| &mut t.view) {
-                    v.som_open = !v.som_open;
+                    v.som_open = true;
                 }
             }
             "double" => self.s.pdf_double = !self.s.pdf_double,
@@ -156,6 +158,9 @@ impl App {
             "table" => self.set_table(!self.table),
             "reglages" => self.reglages = true,
             "extract" => self.extraire(),
+            "volet" => self.basculer_volet(),
+            "palette" => self.palette.open(),
+            "chercher_pdf" => self.chercher_pdf(),
             "clean" => self.panels = !self.panels,
             "full" => self.want_fullscreen = Some(!self.fullscreen),
             "help" => self.help_open = true,

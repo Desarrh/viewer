@@ -18,6 +18,8 @@ mod dialogues;
 mod comparer;
 #[path = "fichiers.rs"]
 mod fichiers;
+#[path = "sobre.rs"]
+mod sobre;
 #[path = "app_b.rs"]
 mod table;
 
@@ -73,6 +75,11 @@ pub struct Settings {
     pub pdf_double: bool,
     #[serde(skip_serializing_if = "nul")]
     pub pdf_teinte: u8,
+    /// Volet de droite ouvert, et son onglet pour chaque type de fichier
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub volet: bool,
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub volet_onglet: std::collections::BTreeMap<String, String>,
 }
 
 /// Raccourcis réglables du lecteur (Réglages › Raccourcis) : (identifiant, nom, défaut).
@@ -83,8 +90,9 @@ pub fn raccourcis_lecteur(s: &Settings) -> Vec<socle::ui::raccourcis::Entree> {
     use socle::ui::raccourcis::{Entree, Raccourci};
     let maj = M::SHIFT;
     let ctrl_maj = M { shift: true, ..M::COMMAND };
-    let defauts: [(&str, &str, M, K); 28] = [
+    let defauts: [(&str, &str, M, K); 29] = [
         ("table", tr!("Retoucher, convertir (B) / regarder (A)"), M::NONE, K::T),
+        ("volet", tr!("Volet"), M::NONE, K::P),
         ("epuree", tr!("Vue épurée"), M::NONE, K::Tab),
         ("plein", tr!("Plein écran"), M::NONE, K::F),
         ("ouvrir", tr!("Ouvrir un fichier…"), M::COMMAND, K::O),
@@ -126,7 +134,8 @@ pub fn raccourcis_lecteur(s: &Settings) -> Vec<socle::ui::raccourcis::Entree> {
 }
 
 /// Identifiants des raccourcis réglables (chaînes statiques pour `keys`).
-const ID_TOUCHES: [&str; 28] = [
+const ID_TOUCHES: [&str; 29] = [
+    "volet",
     "supprimer", "renommer", "montrer", "chemin", "comparer",
     "table", "epuree", "plein", "ouvrir", "fermer", "annuler", "lecture", "recul10", "avance10", "imgprec", "imgsuiv", "debut", "fin", "toutgarder", "capture",
     "soustitres", "stmoins", "stplus", "fortsuiv", "fortprec", "exporter", "pivoterd", "pivoterg",
@@ -190,6 +199,8 @@ struct ImgV {
     tex: Option<TextureHandle>,
     dirty: bool,
     zoom: Option<f32>,
+    /// Échelle affichée à la dernière image (départ du zoom quand l'image est ajustée)
+    echelle: f32,
     crop: bool,
     crop_rect: Option<(Pos2, Pos2)>,
     undo: Vec<(image::RgbaImage, String)>,
@@ -222,6 +233,7 @@ impl ImgV {
             tex: None,
             dirty: false,
             zoom: None,
+            echelle: 1.0,
             crop: false,
             crop_rect: None,
             undo: Vec::new(),
@@ -421,6 +433,8 @@ struct PdfV {
     teinte: u8,
     /// Vignettes des pages (bande de A), rendues petites par le même fil
     mini: HashMap<u32, TextureHandle>,
+    /// Première vignette visible : on garde celles d'autour
+    mini_vu: u32,
 }
 
 impl PdfV {
@@ -612,6 +626,8 @@ pub struct App {
     pub nets: Vec<Rect>,
     /// Commandes de A affichées à la dernière image (une vidéo en lecture les cache)
     chrome: bool,
+    /// Hauteur de la barre du bas : les messages s'affichent au-dessus
+    marge_bas: f32,
     /// Images dessinées (la 1re ne lit pas le dossier : liste et bande arrivent à la 2e)
     dessins: u64,
     /// Raccourcis réglables (rebâtis quand la langue ou les réglages changent)
@@ -751,6 +767,7 @@ impl App {
             occl: Vec::new(),
             nets: Vec::new(),
             chrome: true,
+            marge_bas: 0.0,
             dessins: 0,
             touches: Vec::new(),
             touches_cle: ("", std::collections::BTreeMap::new()),
@@ -1171,6 +1188,7 @@ impl App {
                     double: self.s.pdf_double,
                     teinte: self.s.pdf_teinte,
                     mini: HashMap::new(),
+                    mini_vu: 0,
                 }))
             }
             // Word : lu dans un fil (un gros document ne bloque pas l'ouverture de l'onglet)
@@ -1770,7 +1788,8 @@ impl App {
                     // Libère la mémoire des pages loin de la page courante
                     let cur = v.page;
                     v.tex.retain(|k, _| k.abs_diff(cur) <= 6);
-                    v.mini.retain(|k, _| k.abs_diff(cur) <= 40);
+                    let vu = v.mini_vu;
+                    v.mini.retain(|k, _| k.abs_diff(vu) <= 60);
                 }
                 _ => {}
             }
@@ -1902,6 +1921,9 @@ impl App {
         if a("epuree") {
             self.panels = !self.panels;
         }
+        if a("volet") {
+            self.basculer_volet();
+        }
         // B « Table » (retoucher, convertir) ou retour à A « Onde »
         if a("table") && !self.tabs.is_empty() {
             self.set_table(!self.table);
@@ -1918,6 +1940,7 @@ impl App {
         }
         let (mut no_subs, mut export) = (false, false);
         let mut bascule = a("soustitres");
+        let mut chercher = false;
         let Some(t) = self.tabs.get_mut(self.active) else { return };
         let kind = t.kind;
         match &mut t.view {
@@ -2040,8 +2063,7 @@ impl App {
             }
             View::Pdf(v) => {
                 if ctrl && pressed(Key::F) {
-                    v.find_open = true;
-                    v.focus_find = true;
+                    chercher = true;
                 }
                 if pressed(Key::ArrowRight) || pressed(Key::ArrowDown) && ctrl {
                     v.tourner(true);
@@ -2068,6 +2090,29 @@ impl App {
                     self.neighbour(ctx, -1);
                 }
             }
+            _ => {}
+        }
+        if chercher {
+            self.chercher_pdf();
+        }
+    }
+
+    /// Recherche dans un PDF : ouvre le volet sur son champ.
+    pub(crate) fn chercher_pdf(&mut self) {
+        self.ouvrir_volet(sobre::Volet::Pages);
+        self.panels = true;
+        if let Some(View::Pdf(v)) = self.tabs.get_mut(self.active).map(|t| &mut t.view) {
+            (v.find_open, v.focus_find) = (true, true);
+        }
+    }
+
+    /// Zoom du contenu affiché (boutons de la barre) : facteur, ou ajusté.
+    pub(crate) fn zoomer(&mut self, k: Option<f32>) {
+        let img = |v: &mut ImgV| v.zoom = k.map(|k| (v.zoom.unwrap_or(v.echelle) * k).clamp(0.02, 16.0));
+        match self.tabs.get_mut(self.active).map(|t| &mut t.view) {
+            Some(View::Image(v)) => img(v),
+            Some(View::Cbz(v)) => img(&mut v.img),
+            Some(View::Pdf(v)) => v.zoom = k.map_or(1.0, |k| (v.zoom * k).clamp(0.3, 4.0)),
             _ => {}
         }
     }
@@ -2485,10 +2530,10 @@ fn titres_surs(p: &Path) -> bool {
 /// + − 0 1 : zoom d'une image (0 ajusté, 1 = 100 %).
 fn zoom_clavier(v: &mut ImgV, pressed: &dyn Fn(Key) -> bool) {
     if pressed(Key::Plus) || pressed(Key::Equals) {
-        v.zoom = Some(v.zoom.unwrap_or(1.0) * 1.25);
+        v.zoom = Some(v.zoom.unwrap_or(v.echelle) * 1.25);
     }
     if pressed(Key::Minus) {
-        v.zoom = Some(v.zoom.unwrap_or(1.0) / 1.25);
+        v.zoom = Some(v.zoom.unwrap_or(v.echelle) / 1.25);
     }
     if pressed(Key::Num0) {
         v.zoom = None;

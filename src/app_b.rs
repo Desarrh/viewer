@@ -108,56 +108,6 @@ impl App {
         }
     }
 
-    /// Bande du dossier sous une image (A) : une ligne, vraies proportions, hauteur au plus `h`.
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn bande(&mut self, ui: &Ui, x0: f32, x1: f32, y: f32, h: f32, nb: &[PathBuf], pos: Option<usize>, acts: &mut Vec<Act>) {
-        let p = self.pal;
-        let Some(pl) = self.planche.as_ref().filter(|pl| pl.items.len() == nb.len()) else { return };
-        let g = 8.0;
-        let w = x1 - x0;
-        let c = pos.unwrap_or(0);
-        // fenêtre autour du fichier ouvert : on ajoute à droite puis à gauche tant que ça tient
-        let (mut a, mut b) = (c, c + 1);
-        let largeur = |a: usize, b: usize| (a..b).map(|i| pl.items[i].ratio * h).sum::<f32>() + g * (b - a).saturating_sub(1) as f32;
-        loop {
-            let mut grew = false;
-            if b < nb.len() && largeur(a, b + 1) <= w {
-                b += 1;
-                grew = true;
-            }
-            if a > 0 && largeur(a - 1, b) <= w {
-                a -= 1;
-                grew = true;
-            }
-            if !grew {
-                break;
-            }
-        }
-        if b - a < 2 && nb.len() < 2 {
-            return;
-        }
-        // justifiée si elle remplit presque la largeur, sinon à gauche
-        let somme: f32 = (a..b).map(|i| pl.items[i].ratio).sum();
-        let hh = if b - a >= 6 { ((w - g * (b - a - 1) as f32) / somme).min(h * 1.2) } else { h };
-        let mut x = x0;
-        for i in a..b {
-            let it = &pl.items[i];
-            let r = Rect::from_min_size(pos2(x, y), vec2(it.ratio * hh, hh));
-            x = r.right() + g;
-            vignette(ui, r, it, &nb[i], &p, 2.0);
-            let resp = ui.interact(r, egui::Id::unique(("bande", i)), Sense::click());
-            if i == c {
-                ui.painter().rect_stroke(r.expand(4.0), cr(5.0), Stroke::new(2.0, p.accent), egui::StrokeKind::Inside);
-            } else if resp.hovered() {
-                ui.painter().rect_stroke(r, cr(2.0), Stroke::new(1.5, p.text), egui::StrokeKind::Inside);
-            }
-            if resp.clicked() && i != c {
-                acts.push(Act::OpenPath(nb[i].clone()));
-            }
-            resp.on_hover_text(nb[i].file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default());
-        }
-    }
-
     /// Couleurs de B : l'accent ambre de A passe au rouge (si l'utilisateur garde cet accent).
     pub(super) fn pal_b(&self) -> Palette {
         let mut p = self.pal;
@@ -202,7 +152,7 @@ impl App {
         let bas = if large { ap.bottom() } else { ec.bottom() - m };
         let haut = (y + 30.0).min(bas - 176.0).max(y0);
         let cv = Rect::from_min_max(pos2(cx - 18.0, haut), pos2(cx1 + 14.0, bas));
-        self.b_convertir(ui, cv, cx, cx1, &p, acts);
+        self.b_convertir(ui, cv, cx, cx1, &p, acts, true);
         if large {
             self.assurer_planche(ui.ctx(), &nb, pos);
             let r = Rect::from_min_max(pos2(ec.left() + m, ap.bottom() + 30.0), pos2(ec.right() - m, ec.bottom() - m));
@@ -631,20 +581,23 @@ impl App {
 
     /// Convertir : la seule surface de verre. Formats en onglets typographiques, réglages du
     /// format, taille avant → après (réelle, une fois converti), lot, bouton.
-    fn b_convertir(&mut self, ui: &mut Ui, cv: Rect, cx: f32, cx1: f32, p: &Palette, acts: &mut Vec<Act>) {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn b_convertir(&mut self, ui: &mut Ui, cv: Rect, cx: f32, cx1: f32, p: &Palette, acts: &mut Vec<Act>, carte: bool) {
         let Some(t) = self.tabs.get(self.active) else { return };
         let (k, ext, size, range) = (t.kind, kind::ext(&t.path), t.size, t.range());
         let targets = convert::targets(k, &ext);
-        // verre (marqué pour le socle) avec un liseré
-        let rayon = self.hab.arrondi() as f32;
-        self.hab.marquer(ui.ctx(), cv, rayon);
-        if !self.hab.avec_image() {
-            ui.painter().rect_filled(cv, cr(rayon), self.hab.palette_base().surface);
+        let mut y = cv.top() + if carte { 18.0 } else { -30.0 };
+        // `carte` : sa propre surface de verre et un titre (atelier) ; sinon, dans le volet
+        if carte {
+            let rayon = self.hab.arrondi() as f32;
+            self.hab.marquer(ui.ctx(), cv, rayon);
+            if !self.hab.avec_image() {
+                ui.painter().rect_filled(cv, cr(rayon), self.hab.palette_base().surface);
+            }
+            let reflet = if !self.hab.avec_image() { p.border } else if self.hab.sombre() { Color32::WHITE.gamma_multiply(0.14) } else { Color32::WHITE.gamma_multiply(0.75) };
+            ui.painter().rect_stroke(cv, cr(rayon), Stroke::new(1.0, reflet), egui::StrokeKind::Inside);
+            texte(ui, pos2(cx, y), Align2::LEFT_TOP, tr!("Convertir"), fb(15.0), p.text);
         }
-        let reflet = if !self.hab.avec_image() { p.border } else if self.hab.sombre() { Color32::WHITE.gamma_multiply(0.14) } else { Color32::WHITE.gamma_multiply(0.75) };
-        ui.painter().rect_stroke(cv, cr(rayon), Stroke::new(1.0, reflet), egui::StrokeKind::Inside);
-        let mut y = cv.top() + 18.0;
-        texte(ui, pos2(cx, y), Align2::LEFT_TOP, tr!("Convertir"), fb(15.0), p.text);
         if targets.is_empty() {
             texte(ui, pos2(cx, y + 34.0), Align2::LEFT_TOP, tr!("Aucune conversion pour ce type de fichier."), f(13.0), p.muted);
             return;
@@ -870,7 +823,7 @@ impl App {
 }
 
 /// Une vignette : l'image (aux vraies proportions), sinon une fiche nette.
-fn vignette(ui: &Ui, r: Rect, it: &Vignette, path: &Path, p: &Palette, rayon: f32) {
+pub(super) fn vignette(ui: &Ui, r: Rect, it: &Vignette, path: &Path, p: &Palette, rayon: f32) {
     match &it.tex {
         Some(t) => {
             egui::Image::new((t.id(), r.size())).corner_radius(cr(rayon)).paint_at(ui, r);

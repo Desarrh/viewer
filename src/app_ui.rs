@@ -153,7 +153,7 @@ fn pas_regle(duree: f64) -> f64 {
 }
 
 /// Règle des temps sous une onde ou une frise.
-fn regle(ui: &Ui, x0: f32, x1: f32, y: f32, dur: f64, doux: Color32) {
+pub(super) fn regle(ui: &Ui, x0: f32, x1: f32, y: f32, dur: f64, doux: Color32) {
     let dur = dur.max(0.001);
     let pas = pas_regle(dur);
     let xt = |t: f64| x0 + (x1 - x0) * (t / dur) as f32;
@@ -194,10 +194,6 @@ impl La {
     pub fn y(&self, v: f32) -> f32 {
         self.ec.top() + v * self.sy
     }
-    /// Assez large pour la liste du dossier à droite.
-    pub fn large(&self) -> bool {
-        self.ec.width() >= 1000.0
-    }
 }
 
 /// Ce que l'interface demande ; exécuté après le dessin (pas d'emprunt croisé).
@@ -217,9 +213,13 @@ pub(super) enum Act {
     Edit(&'static str),
     Undo,
     Save(bool),
-    Crop,
     LoadSubs,
     CopyPath,
+    /// Commande de la palette, par son identifiant
+    Commande(String),
+    /// Zoom du contenu : facteur, ou ajusté
+    Zoom(Option<f32>),
+    PagePdf(bool),
     Piste(usize),
     BasculerSubs,
     SousTitres(u64),
@@ -289,6 +289,7 @@ impl App {
         self.occl.clear();
         self.nets.clear();
         self.chrome = true;
+        self.marge_bas = 0.0;
         self.fond_contenu(&ctx);
         let mut acts = Vec::new();
         egui::CentralPanel::default().frame(Frame::NONE).show(ui, |ui| {
@@ -425,13 +426,6 @@ impl App {
                 Act::Edit(w) => self.edit_image(w),
                 Act::Undo => self.undo_image(),
                 Act::Save(replace) => self.save_current(replace),
-                Act::Crop => {
-                    self.set_table(true);
-                    if let Some(View::Image(v)) = self.tabs.get_mut(self.active).map(|t| &mut t.view) {
-                        v.crop = true;
-                        v.crop_rect = None;
-                    }
-                }
                 Act::LoadSubs => {
                     if let Some(p) = winx::open_dialog().into_iter().next()
                         && !self.attach_subs(&p) {
@@ -443,6 +437,13 @@ impl App {
                 Act::BasculerSubs => self.basculer_sous_titres(),
                 Act::SousTitres(f) => self.choisir_sous_titres(Some(f)),
                 Act::Piste(i) => self.choisir_piste(i),
+                Act::Commande(id) => self.run_command(ctx, &id),
+                Act::Zoom(k) => self.zoomer(k),
+                Act::PagePdf(avant) => {
+                    if let Some(View::Pdf(v)) = self.tabs.get_mut(self.active).map(|t| &mut t.view) {
+                        v.tourner(avant);
+                    }
+                }
                 Act::Comparer => self.comparer(),
                 Act::ComparerZoom(k) => self.comparer_zoom(k),
                 Act::ComparerVoisine(d) => self.comparer_voisine(d),
@@ -534,13 +535,14 @@ impl App {
     fn draw_haut(&mut self, ctx: &egui::Context) {
         let p = self.pal;
         let ec = ctx.content_rect();
+        let haut = if self.tabs.is_empty() || self.table { 14.0 } else { 58.0 }; // sous la barre du haut
         if let Some(j) = &self.job {
             let fr = f32::from_bits(j.progress.load(Ordering::Relaxed));
             let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("progression")));
             let bar = Rect::from_min_size(ec.min, vec2(ec.width() * fr.clamp(0.02, 1.0), 3.0));
             painter.rect_filled(bar, CornerRadius::ZERO, p.accent);
             let lab = format!("{} {}", j.label, tr!("{p} %", p = format!("{:.0}", fr * 100.0)));
-            let r = painter.text(pos2(ec.center().x, ec.top() + 14.0), Align2::CENTER_TOP, lab, mono(12.0), p.text);
+            let r = painter.text(pos2(ec.center().x, ec.top() + haut), Align2::CENTER_TOP, lab, mono(12.0), p.text);
             self.occl.push(bar.union(r.expand(4.0)));
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
             return;
@@ -548,11 +550,11 @@ impl App {
         // Pastille « v1.2.3 » (une version existe) tant que les commandes sont affichées, jamais
         // sur une vidéo seule ; elle montre aussi l'avancement de l'installation.
         if self.chrome && self.maj.disponible().is_some() {
-            let a = egui::Area::new(egui::Id::unique("maj-pastille")).order(egui::Order::Foreground).anchor(Align2::CENTER_TOP, vec2(0.0, 10.0)).show(ctx, |ui| self.maj.pastille(ui, &p));
+            let a = egui::Area::new(egui::Id::unique("maj-pastille")).order(egui::Order::Foreground).anchor(Align2::CENTER_TOP, vec2(0.0, haut)).show(ctx, |ui| self.maj.pastille(ui, &p));
             self.occl.push(a.response.rect);
         }
         // Avancement ou erreur d'une installation, en bas de la fenêtre
-        let a = egui::Area::new(egui::Id::unique("maj-bandeau")).order(egui::Order::Foreground).anchor(Align2::CENTER_BOTTOM, vec2(0.0, -10.0)).show(ctx, |ui| {
+        let a = egui::Area::new(egui::Id::unique("maj-bandeau")).order(egui::Order::Foreground).anchor(Align2::CENTER_BOTTOM, vec2(0.0, -10.0 - self.marge_bas)).show(ctx, |ui| {
             ui.set_max_width((ec.width() - 40.0).clamp(320.0, 560.0));
             self.maj.bandeau(ui, &p);
         });
@@ -567,7 +569,7 @@ impl App {
             return;
         }
         let p = self.pal;
-        let toast = egui::Area::new(egui::Id::unique("toast")).anchor(Align2::CENTER_BOTTOM, vec2(0.0, -28.0)).order(egui::Order::Tooltip).show(ctx, |ui| {
+        let toast = egui::Area::new(egui::Id::unique("toast")).anchor(Align2::CENTER_BOTTOM, vec2(0.0, -14.0 - self.marge_bas)).order(egui::Order::Tooltip).show(ctx, |ui| {
             Frame::new().fill(p.popup).stroke(Stroke::new(1.0, p.border)).corner_radius(cr(10.0)).inner_margin(Margin::symmetric(14, 8)).show(ui, |ui| self.toasts.ui(ui, &p));
         });
         self.occl.push(toast.response.rect);
@@ -726,111 +728,6 @@ impl App {
         zone
     }
 
-    /// Onglets ouverts (s'il y en a plusieurs) : noms en une ligne, en haut à gauche.
-    fn onglets(&self, ui: &Ui, la: &La, x_max: f32, acts: &mut Vec<Act>) -> Rect {
-        if self.tabs.len() < 2 {
-            return Rect::NOTHING;
-        }
-        let p = self.pal;
-        let y = la.y(16.0);
-        let mut x = la.x0;
-        let mut zone = Rect::NOTHING;
-        let n = self.tabs.len() as f32;
-        let max_w = ((x_max - la.x0) / n - 34.0).clamp(60.0, 200.0);
-        for (i, t) in self.tabs.iter().enumerate() {
-            let sel = i == self.active;
-            let g = socle::ui::trunc(ui, &t.name(), if sel { fb(12.5) } else { f(12.5) }, if sel { p.text } else { p.muted }, max_w);
-            let r = Rect::from_min_size(pos2(x, y), g.size());
-            if r.right() > x_max {
-                break;
-            }
-            let hit = r.expand2(vec2(6.0, 6.0));
-            let resp = ui.interact(hit, egui::Id::unique(("onglet", t.id)), Sense::click());
-            ui.painter().galley(r.min, g, p.text);
-            if sel || resp.hovered() {
-                ui.painter().hline(r.x_range(), r.bottom() + 4.0, Stroke::new(if sel { 2.0 } else { 1.0 }, if sel { p.accent } else { p.muted }));
-            }
-            if t.dirty() {
-                ui.painter().circle_filled(pos2(r.right() + 7.0, r.center().y), 2.5, p.accent);
-            }
-            if resp.middle_clicked() {
-                acts.push(Act::CloseTab(i));
-            } else if resp.clicked() {
-                acts.push(Act::ActivateTab(i));
-            }
-            let resp = resp.on_hover_text(format!("{}\n{}", t.path.to_string_lossy(), tr!("Clic du milieu : fermer (Ctrl+W)")));
-            zone = zone.union(resp.rect);
-            x = r.right() + 22.0;
-        }
-        self.verre(ui, zone, 8.0);
-        zone
-    }
-
-    /// Dossier, titre d'affiche (nom sans extension), données techniques. Renvoie le rectangle
-    /// du bloc.
-    #[allow(clippy::too_many_arguments)]
-    fn entete(&self, ui: &Ui, la: &La, dossier: &str, titre: &str, taille: f32, max_w: f32, infos: &[String]) -> Rect {
-        let p = self.pal;
-        let d = texte_max(ui, pos2(la.x0, la.y(46.0)), Align2::LEFT_TOP, dossier, fb(13.0), p.muted, max_w);
-        let mut size = taille * la.k;
-        let w = ui.painter().layout_no_wrap(titre.to_string(), fd(size), p.text).size().x;
-        if w > max_w {
-            size = (size * max_w / w).max(taille * la.k * 0.55);
-        }
-        let t = texte_max(ui, pos2(la.x0 - 3.0, la.y(62.0)), Align2::LEFT_TOP, titre, fd(size), p.text, max_w);
-        let mut x = la.x0;
-        let mut zone = d.union(t);
-        for (i, s) in infos.iter().enumerate() {
-            let gw = ui.painter().layout_no_wrap(s.clone(), mono(13.0), p.text).size().x;
-            if x + gw > la.x0 + max_w {
-                break;
-            }
-            let r = texte(ui, pos2(x, t.bottom() + 6.0), Align2::LEFT_TOP, s, mono(13.0), if i == 0 { p.text } else { p.muted });
-            zone = zone.union(r);
-            x = r.right() + 18.0;
-        }
-        self.verre(ui, zone, 12.0);
-        zone
-    }
-
-    /// Liste du dossier (comme un dos de disque) : position, puis les fichiers autour du fichier
-    /// ouvert. Clic : ouvrir à la place. Renvoie la zone.
-    #[allow(clippy::too_many_arguments)]
-    fn liste(&mut self, ui: &Ui, lx0: f32, x1: f32, y0: f32, max_rows: usize, nb: &[PathBuf], cur: Option<usize>, acts: &mut Vec<Act>) -> Rect {
-        let p = self.pal;
-        if nb.len() < 2 || max_rows < 2 || self.dessins == 0 {
-            return Rect::NOTHING;
-        }
-        let ci = cur.unwrap_or(0);
-        let mut zone = texte(ui, pos2(x1, y0), Align2::RIGHT_TOP, &format!("{} / {}", ci + 1, nb.len()), mono(12.0), p.muted);
-        let n = max_rows.min(nb.len());
-        let start = ci.saturating_sub(2).min(nb.len() - n);
-        let pas = (26.0 * self.hab.densite()).round();
-        let mut y = y0 + pas;
-        for (i, path) in nb.iter().enumerate().skip(start).take(n) {
-            let c = Some(i) == cur;
-            let cy = y + 12.0;
-            let row = Rect::from_min_max(pos2(lx0 - 16.0, y), pos2(x1 + 4.0, y + 24.0));
-            let r = ui.interact(row, egui::Id::unique(("liste", i)), Sense::click());
-            if c {
-                ui.painter().rect_filled(Rect::from_min_size(pos2(lx0 - 14.0, cy - 9.0), vec2(2.5, 18.0)), CornerRadius::ZERO, p.accent);
-            }
-            let num = texte(ui, pos2(lx0, cy), Align2::LEFT_CENTER, &format!("{:02}", i + 1), mono(12.0), if c { p.accent } else { p.muted });
-            let size = self.taille(path);
-            let sr = texte(ui, pos2(x1, cy), Align2::RIGHT_CENTER, &kind::human_size(size), mono(12.0), p.muted);
-            let name = path.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-            let fg = if c || r.hovered() { p.text } else { p.text.gamma_multiply(0.82) };
-            texte_max(ui, pos2(num.left() + 30.0, cy), Align2::LEFT_CENTER, &name, if c { fb(14.0) } else { f(14.0) }, fg, sr.left() - num.left() - 42.0);
-            if r.clicked() && !c {
-                acts.push(Act::OpenPath(path.clone()));
-            }
-            zone = zone.union(row);
-            y += pas;
-        }
-        self.verre(ui, zone, 8.0);
-        zone
-    }
-
     /// Zone de verre sous un texte posé sur le fond : avec le fond « Windows » (net), le texte
     /// reste lisible quelle que soit la partie du bureau qui passe dessous.
     fn verre(&self, ui: &Ui, r: Rect, marge: f32) {
@@ -859,813 +756,6 @@ impl App {
         (base, fond)
     }
 
-    /// Compteur d'affiche (grand nombre + petit total), en bas à gauche.
-    fn compteur(&self, ui: &Ui, la: &La, bas: f32, grand: &str, taille: f32, petit: &str) -> Rect {
-        let p = self.pal;
-        let c = texte(ui, pos2(la.x0 - 4.0, bas), Align2::LEFT_BOTTOM, grand, fd(taille * la.k), p.text);
-        let r2 = texte(ui, pos2(c.right() + 10.0, c.bottom() - taille * la.k * 0.21), Align2::LEFT_BOTTOM, petit, f(20.0 * la.k.max(0.8)), p.muted);
-        self.verre(ui, c.union(r2), 10.0);
-        c
-    }
-
-    /// Bouton de format (choix dans une liste) suivi du bouton principal, alignés à droite sur
-    /// `x1`. Renvoie (format cliqué ?, principal cliqué ?, zone).
-    #[allow(clippy::too_many_arguments)]
-    fn format_et_action(&self, ui: &Ui, x1: f32, ym: f32, inv: bool, fmt: &str, fmt_info: &str, action: &str, ic: Icon, info: &str, w_action: f32) -> (Response, bool, Rect) {
-        let p = self.pal;
-        let rx = Rect::from_min_size(pos2(x1 - w_action, ym - 18.0), vec2(w_action, 36.0));
-        let go = btn(ui, "action", rx, Genre::Principal, false, inv, action, Some(ic), info, &p).clicked();
-        let fw = (ui.painter().layout_no_wrap(fmt.to_string(), f(14.0), p.text).size().x + 28.0).max(64.0);
-        let rf = Rect::from_min_size(pos2(rx.left() - fw - 8.0, ym - 18.0), vec2(fw, 36.0));
-        let fr = btn(ui, "format", rf, Genre::Secondaire, false, inv, fmt, None, fmt_info, &p);
-        self.verre(ui, rf.union(rx), 6.0);
-        (fr, go, rf.union(rx))
-    }
-
-    // -----------------------------------------------------------------------------------------
-    // A « Onde »
-    // -----------------------------------------------------------------------------------------
-
-    fn draw_a(&mut self, ui: &mut Ui, acts: &mut Vec<Act>) {
-        let ec = ui.max_rect();
-        let la = La::new(ec);
-        let kind = self.tabs[self.active].kind;
-        if self.comparaison() {
-            self.draw_comparer(ui, &la, acts);
-            return;
-        }
-        let depuis = self.last_move.elapsed().as_secs_f32();
-        let moved = depuis < 2.5;
-        let media_playing = self.tabs[self.active].player().map(|p| p.playing()).unwrap_or(false);
-        // Vidéo : la vidéo occupe toute la fenêtre ; le reste apparaît au mouvement ou en pause.
-        // Vue épurée (Tab) : seulement le contenu, le reste au mouvement de la souris.
-        let cache = if kind == Kind::Video { media_playing } else { !self.panels };
-        let chrome = !cache || moved;
-        self.chrome = chrome;
-        if cache && moved {
-            // une image de plus pour cacher le reste quand la souris s'arrête (rien au repos)
-            ui.ctx().request_repaint_after(std::time::Duration::from_secs_f32(2.55 - depuis));
-        }
-        // 1re image : sans lire le dossier (la liste arrive à l'image suivante)
-        let nb = if self.dessins == 0 { Arc::default() } else { self.neighbours(self.active) };
-        let pos = nb.iter().position(|q| *q == self.tabs[self.active].path);
-        let busy_err = matches!(self.tabs[self.active].view, View::Error(_));
-        if busy_err {
-            self.a_erreur(ui, &la, acts);
-            return;
-        }
-        match kind {
-            Kind::Audio => self.a_son(ui, &la, chrome, &nb, pos, acts),
-            Kind::Video => self.a_video(ui, &la, chrome, &nb, pos, acts),
-            Kind::Image => self.a_image(ui, &la, chrome, &nb, pos, acts),
-            Kind::Zip => self.a_zip(ui, &la, chrome, acts),
-            Kind::Pdf | Kind::Docx | Kind::Cbz => self.a_document(ui, &la, chrome, &nb, pos, acts),
-            Kind::Text | Kind::Unknown => self.a_texte(ui, &la, chrome, acts),
-        }
-    }
-
-    fn inv(&self) -> bool {
-        self.hab.avec_image() && self.hab.verre_invisible()
-    }
-
-    fn dossier_de(path: &Path) -> String {
-        path.parent().and_then(|d| d.file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
-    }
-
-    fn stem(path: &Path) -> String {
-        path.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
-    }
-
-    fn a_erreur(&mut self, ui: &mut Ui, la: &La, acts: &mut Vec<Act>) {
-        let p = self.pal;
-        let inv = self.inv();
-        let t = &self.tabs[self.active];
-        let (dossier, titre, ext) = (Self::dossier_de(&t.path), Self::stem(&t.path), kind::ext(&t.path).to_uppercase());
-        let msg = match &t.view {
-            View::Error(e) => e.clone(),
-            _ => String::new(),
-        };
-        let ic = self.icones_haut(ui, la, inv, acts, false);
-        self.onglets(ui, la, ic.left() - 20.0, acts);
-        let h = self.entete(ui, la, &dossier, &titre, 66.0, la.x1 - la.x0 - 200.0, &[ext]);
-        let g = ui.painter().layout(msg, f(18.0), p.muted, la.x1 - la.x0);
-        ui.painter().galley(pos2(la.x0, h.bottom() + 40.0), g, p.muted);
-    }
-
-    // ---------- Son : la forme d'onde sur l'horizon de l'image ----------
-
-    fn a_son(&mut self, ui: &mut Ui, la: &La, chrome: bool, nb: &[PathBuf], pos: Option<usize>, acts: &mut Vec<Act>) {
-        let p = self.pal;
-        let inv = self.inv();
-        let (fort, doux, acc) = (p.text, p.muted, p.accent);
-        let ic = if chrome { self.icones_haut(ui, la, inv, acts, true) } else { Rect::NOTHING };
-        let liste_w = if la.large() { 300.0 } else { 0.0 };
-        if chrome {
-            self.onglets(ui, la, ic.left() - 20.0, acts);
-        }
-        let (dossier, titre, ext, size) = {
-            let t = &self.tabs[self.active];
-            (Self::dossier_de(&t.path), Self::stem(&t.path), kind::ext(&t.path), t.size)
-        };
-        let ext_s = ext.clone();
-        let mut infos = vec![ext.to_uppercase()];
-        if let Some(pl) = self.tabs[self.active].player()
-            && pl.duration > 0.0 {
-                infos.push(format!("{:.0} kb/s", size as f64 * 8.0 / pl.duration / 1000.0));
-            }
-        infos.push(kind::human_size(size));
-        if chrome {
-            self.entete(ui, la, &dossier, &titre, 66.0, la.x1 - la.x0 - liste_w - 60.0, &infos);
-            if liste_w > 0.0 {
-                let rows = ((la.y(400.0) - la.y(130.0)) / 26.0) as usize;
-                self.liste(ui, la.x1 - liste_w, la.x1, la.y(104.0), rows.min(9), nb, pos, acts);
-            }
-        }
-        let (ext_l, extrait) = (ext_s.as_str(), self.extrait);
-        let choix = extraits(Kind::Audio, ext_l);
-        let t = &mut self.tabs[self.active];
-        let Tab { view, sel, .. } = t;
-        let View::Media(m) = view else { return };
-        if let Some(e) = &m.err {
-            texte(ui, pos2(la.x0, la.y(300.0)), Align2::LEFT_TOP, &tr!("Lecture impossible : {e}", e = e), f(18.0), p.del);
-            return;
-        }
-        let Some(pl) = m.p.as_mut() else { return };
-        boucle(pl, sel, m.loop_sel);
-        let dur = pl.duration.max(0.001);
-        let (x0, x1) = (la.x0, la.x1);
-        let base = la.y(483.0);
-        let (haut, bas) = ((170.0 * la.sy).max(60.0), (58.0 * la.sy).max(20.0));
-        let xt = |t: f64| x0 + (x1 - x0) * (t / dur).clamp(0.0, 1.0) as f32;
-        let (a, b) = (sel.0.unwrap_or(0.0), sel.1.unwrap_or(dur));
-        let coupe = sel.0.is_some() || sel.1.is_some();
-        let (xi, xo, xl) = (xt(a), xt(b), xt(pl.time()));
-        match m.peaks.as_deref() {
-            Some(pk) if !pk.is_empty() => {
-                let pas = 4.0;
-                let n = ((x1 - x0) / pas) as usize;
-                for i in 0..n {
-                    let (s0, s1) = (i * pk.len() / n, ((i + 1) * pk.len() / n).max(i * pk.len() / n + 1).min(pk.len()));
-                    let v = pk[s0..s1].iter().cloned().fold(0.0f32, f32::max).sqrt().clamp(0.03, 1.0);
-                    let x = x0 + i as f32 * pas + 1.0;
-                    let dans = x >= xi && x <= xo;
-                    let lu = x <= xl;
-                    let c = match (lu, dans) {
-                        (true, true) => acc,
-                        (true, false) => acc.gamma_multiply(0.5),
-                        (false, true) => fort.gamma_multiply(0.9),
-                        (false, false) => fort.gamma_multiply(0.38),
-                    };
-                    ui.painter().rect_filled(Rect::from_min_max(pos2(x, base - haut * v), pos2(x + 2.5, base - 1.0)), CornerRadius::ZERO, c);
-                    ui.painter().rect_filled(Rect::from_min_max(pos2(x, base + 1.0), pos2(x + 2.5, base + 1.0 + bas * v)), CornerRadius::ZERO, c.gamma_multiply(0.38));
-                }
-            }
-            _ => {
-                texte(ui, pos2((x0 + x1) / 2.0, base - 30.0), Align2::CENTER_CENTER, tr!("Analyse de la forme d'onde…"), f(14.0), doux);
-            }
-        }
-        let (yh, yb) = (base - haut - 30.0, base + bas + 8.0);
-        crochets(ui, xi, xo, yh, yb, coupe, a, b, acc, doux);
-        ui.painter().vline(xl, (base - haut - 8.0)..=yb, Stroke::new(1.0, fort));
-        ui.painter().rect_filled(Rect::from_center_size(pos2(xl, base - haut - 8.0), vec2(7.0, 7.0)), CornerRadius::ZERO, fort);
-        regle(ui, x0, x1, yb + 14.0, dur, doux);
-        let zone = Rect::from_min_max(pos2(x0 - 8.0, yh - 10.0), pos2(x1 + 8.0, yb + 4.0));
-        glisser(ui, "onde", zone, x0, x1, pl, sel, (xi, xo), &[]);
-        self.hab.marquer(ui.ctx(), Rect::from_min_max(zone.min - vec2(4.0, 0.0), pos2(zone.max.x + 4.0, yb + 36.0)), 10.0);
-
-        // bas : compteur, lecture, extrait
-        if !chrome {
-            return;
-        }
-        let now = pl_time(&mut self.tabs[self.active]);
-        let cpt = self.compteur_media(ui, la, now, dur);
-        let t = &mut self.tabs[self.active];
-        let View::Media(m) = &mut t.view else { return };
-        let Some(pl) = m.p.as_mut() else { return };
-        let ym = cpt.center().y + 4.0;
-        let x0t = cpt.right() + 120.0 * la.k;
-        let x = transport(ui, x0t, ym, pl, &mut m.loop_sel, inv, &p, false, acts);
-        self.hab.marquer(ui.ctx(), Rect::from_min_max(pos2(x0t - 22.0, ym - 30.0), pos2(x.max(x0t) + 18.0, ym + 30.0)), 10.0);
-        let (lab, info) = choix.iter().find(|c| c.0 == extrait).or(choix.first()).map(|c| (c.1.clone(), c.2.clone())).unwrap_or_default();
-        let (fr, go, _) = self.format_et_action(ui, la.x1, ym, inv, &lab, &tr!("Format de l'extrait : {f}", f = info), tr!("Extraire"), Icon::Scissors, tr!("Enregistrer l'extrait à côté (sans écraser)"), 116.0);
-        menu_extrait(&fr, &choix, extrait, acts);
-        if go {
-            acts.push(Act::Extract);
-        }
-    }
-
-    fn compteur_media(&self, ui: &Ui, la: &La, now: f64, dur: f64) -> Rect {
-        self.compteur(ui, la, la.y(748.0), &mmss(now), 84.0, &format!("/ {}", mmss(dur)))
-    }
-
-    // ---------- Vidéo : la vidéo est le fond ----------
-
-    fn a_video(&mut self, ui: &mut Ui, la: &La, chrome: bool, nb: &[PathBuf], pos: Option<usize>, acts: &mut Vec<Act>) {
-        let p = self.pal;
-        let inv = self.inv();
-        let (fort, doux, acc) = (p.text, p.muted, p.accent);
-        let ec = la.ec;
-        let mut cuts: Vec<Rect> = Vec::new();
-        // Copie CPU : la vidéo est dans le tampon, sous l'interface, plein cadre. Affichage GPU
-        // direct : la vidéo est une sous-fenêtre au-dessus de l'interface ; elle s'arrête au-dessus
-        // du bas (frise, commandes, toujours visibles), et le haut (titre, liste) ne s'affiche
-        // que sur l'image arrêtée qui la remplace en pause : rien n'est jamais posé sur la vidéo.
-        let bas_video = la.y(530.0) - 42.0;
-        let (gpu, fixe, vrect) = {
-            let t = &mut self.tabs[self.active];
-            let View::Media(m) = &mut t.view else { return };
-            let gpu = m.p.as_ref().is_some_and(|p| p.hw_render);
-            let zone = if gpu { Rect::from_min_max(ec.min, pos2(ec.right(), bas_video)) } else { ec };
-            // sous-titres au-dessus de la frise quand elle est affichée
-            video_dans(ui, zone, m, &p, (chrome && !gpu).then(|| la.y(530.0) - 46.0));
-            if m.err.is_some() || m.p.is_none() {
-                return;
-            }
-            (gpu, m.still.is_some(), m.vrect.unwrap_or(zone))
-        };
-        let haut = chrome && (!gpu || fixe);
-        let bas = chrome || gpu;
-        self.chrome = haut || bas;
-        // GPU en lecture : les icônes du haut seulement si elles tombent à côté de la vidéo
-        let icones = haut || (chrome && gpu && !vrect.intersects(Rect::from_min_max(pos2(la.x1 - 200.0, la.y(40.0)), pos2(la.x1, la.y(72.0)))));
-        if icones {
-            let ic = self.icones_haut(ui, la, inv, acts, true);
-            if haut {
-                self.onglets(ui, la, ic.left() - 20.0, acts);
-            }
-        }
-        if haut {
-            let (dossier, titre, ext, size, pl_info) = {
-                let t = &mut self.tabs[self.active];
-                let (d, ti, e, s) = (Self::dossier_de(&t.path), Self::stem(&t.path), kind::ext(&t.path), t.size);
-                let info = t.player().map(|pl| (pl.size, pl.duration)).unwrap_or(((0, 0), 0.0));
-                (d, ti, e, s, info)
-            };
-            let mut infos = vec![ext.to_uppercase()];
-            if pl_info.0.0 > 0 {
-                infos.push(format!("{} × {}", pl_info.0.0, pl_info.0.1));
-            }
-            if pl_info.1 > 0.0 {
-                infos.push(format!("{:.1} Mb/s", size as f64 * 8.0 / pl_info.1 / 1e6).replace('.', if socle::i18n::current() == "fr" { "," } else { "." }));
-            }
-            infos.push(kind::human_size(size));
-            let liste_w = if la.large() { 300.0 } else { 0.0 };
-            self.entete(ui, la, &dossier, &titre, 66.0, la.x1 - la.x0 - liste_w - 60.0, &infos);
-            if liste_w > 0.0 {
-                self.liste(ui, la.x1 - liste_w, la.x1, la.y(104.0), 6, nb, pos, acts);
-            }
-        }
-        let (ext_s, extrait) = (kind::ext(&self.tabs[self.active].path), self.extrait);
-        let choix = extraits(Kind::Video, &ext_s);
-        let sfind = {
-            let t = &self.tabs[self.active];
-            matches!(&t.view, View::Media(m) if m.sfind_open)
-        };
-        // L1 : la barre de recherche reste affichée pendant la saisie, même sans la souris
-        if sfind {
-            self.subs_find(ui.ctx());
-        }
-        let t = &mut self.tabs[self.active];
-        let Tab { view, sel, .. } = t;
-        let View::Media(m) = view else { return };
-        let Some(pl) = m.p.as_mut() else { return };
-        boucle(pl, sel, m.loop_sel);
-        if !bas {
-            return;
-        }
-        let dur = pl.duration.max(0.001);
-        let (x0, x1) = (la.x0, la.x1);
-        let (fy0, fh) = (la.y(530.0), (62.0 * la.sy).max(40.0));
-        // Les commandes sont posées sur la vidéo (ou son fond tiré de l'image) : un panneau
-        // les garde lisibles, quelle que soit la vidéo et le thème.
-        ui.painter().rect_filled(Rect::from_min_max(pos2(x0 - 14.0, fy0 - 34.0), pos2(x1 + 14.0, ec.bottom() + 4.0)), cr(12.0), p.popup.gamma_multiply(0.82));
-        let xt = |t: f64| x0 + (x1 - x0) * (t / dur).clamp(0.0, 1.0) as f32;
-        let (a, b) = (sel.0.unwrap_or(0.0), sel.1.unwrap_or(dur));
-        let coupe = sel.0.is_some() || sel.1.is_some();
-        let (xi, xo, xl) = (xt(a), xt(b), xt(pl.time()));
-        // frise : les images de la vidéo, recadrées au format des tuiles
-        let n = (((x1 - x0) / 100.0).round() as usize).clamp(4, 16);
-        let iw = (x1 - x0) / n as f32;
-        let nth = m.thumbs.len();
-        for k in 0..n {
-            let r = Rect::from_min_size(pos2(x0 + k as f32 * iw, fy0), vec2(iw - 1.0, fh));
-            let idx = (((k as f32 + 0.5) / n as f32) * nth as f32) as usize;
-            let tex = (0..nth).flat_map(|d| [idx.saturating_sub(d), (idx + d).min(nth.saturating_sub(1))]).find_map(|i| m.thumbs.get(i).and_then(|t| t.as_ref()));
-            match tex {
-                Some(t) => {
-                    let s = t.size_vec2();
-                    let (ra, ta) = (r.width() / r.height(), s.x / s.y);
-                    let uv = if ta > ra {
-                        let w = ra / ta;
-                        Rect::from_min_max(pos2(0.5 - w / 2.0, 0.0), pos2(0.5 + w / 2.0, 1.0))
-                    } else {
-                        let h = ta / ra;
-                        Rect::from_min_max(pos2(0.0, 0.5 - h / 2.0), pos2(1.0, 0.5 + h / 2.0))
-                    };
-                    ui.painter().image(t.id(), r, uv, Color32::WHITE);
-                }
-                None => {
-                    ui.painter().rect_filled(r, CornerRadius::ZERO, Color32::from_black_alpha(90));
-                }
-            }
-        }
-        let voile = Color32::from_black_alpha(115);
-        ui.painter().rect_filled(Rect::from_min_max(pos2(x0, fy0), pos2(xi, fy0 + fh)), CornerRadius::ZERO, voile);
-        ui.painter().rect_filled(Rect::from_min_max(pos2(xo, fy0), pos2(x1, fy0 + fh)), CornerRadius::ZERO, voile);
-        let (yh, yb) = (fy0 - 30.0, fy0 + fh + 8.0);
-        crochets(ui, xi, xo, yh, yb, coupe, a, b, acc, doux);
-        if coupe {
-            for (xx, dx) in [(xi, 1.0), (xo, -1.0)] {
-                ui.painter().rect_stroke(Rect::from_min_max(pos2(xx.min(xx + 3.0 * dx), fy0), pos2(xx.max(xx + 3.0 * dx), fy0 + fh)), CornerRadius::ZERO, Stroke::new(1.5, acc), egui::StrokeKind::Inside);
-            }
-            ui.painter().hline(xi..=xo, fy0, Stroke::new(1.5, acc));
-            ui.painter().hline(xi..=xo, fy0 + fh, Stroke::new(1.5, acc));
-        }
-        // repères : points forts (L2) en blanc, phrases trouvées (L1) en accent
-        let mut marks: Vec<Mark> = m.moments.iter().flatten().map(|x| (x.t, fort.gamma_multiply(0.85), tr!("Point fort à {t} · +{g} dB   (N suivant · E exporter ±10 s)", t = hms(x.t), g = format!("{:.0}", x.gain)))).collect();
-        if sfind {
-            marks.extend(m.sfind_hits.iter().map(|t| (*t + m.sub_offset, acc, tr!("« {q} » à {t}", q = m.sfind.trim(), t = hms(*t + m.sub_offset)))));
-        }
-        let hover = ui.input(|i| i.pointer.hover_pos());
-        let mut tip: Option<String> = None;
-        for (t, c, label) in &marks {
-            let x = xt(*t);
-            let y = fy0 - 6.0;
-            ui.painter().add(egui::Shape::convex_polygon(vec![pos2(x - 4.0, y - 6.0), pos2(x + 4.0, y - 6.0), pos2(x, y)], *c, Stroke::NONE));
-            if hover.is_some_and(|h| (h.x - x).abs() < 6.0 && h.y > y - 10.0 && h.y < fy0 + fh) {
-                tip = Some(label.clone());
-            }
-        }
-        if let Some(tip) = tip {
-            egui::Tooltip::always_open(ui.ctx().clone(), ui.layer_id(), egui::Id::unique("repere"), egui::PopupAnchor::Pointer).show(|ui| ui.label(tip));
-        }
-        ui.painter().vline(xl, (fy0 - 14.0)..=yb, Stroke::new(2.0, fort));
-        regle(ui, x0, x1, yb + 10.0, dur, doux);
-        let zone = Rect::from_min_max(pos2(x0 - 8.0, yh - 10.0), pos2(x1 + 8.0, yb + 4.0));
-        let snaps: Vec<f64> = marks.iter().map(|m| m.0).collect();
-        glisser(ui, "frise", zone, x0, x1, pl, sel, (xi, xo), &snaps);
-
-        // bas : compteur, lecture, capture, extrait
-        let cpt = texte(ui, pos2(la.x0 - 4.0, la.y(748.0)), Align2::LEFT_BOTTOM, &mmss(pl.time()), fd(84.0 * la.k), fort);
-        texte(ui, pos2(cpt.right() + 10.0, cpt.bottom() - 84.0 * la.k * 0.21), Align2::LEFT_BOTTOM, &format!("/ {}", mmss(dur)), f(20.0 * la.k.max(0.8)), doux);
-        let ym = cpt.center().y + 4.0;
-        let mut x = cpt.right() + 120.0 * la.k;
-        x = transport_base(ui, x, ym, pl, inv, &p, acts);
-        x += 22.0;
-        let has_subs = m.subs.is_some();
-        let tip = if has_subs || !m.st_pistes.is_empty() { tr!("Sous-titres (V)") } else { tr!("Charger des sous-titres…") };
-        let rst = btn(ui, "st", Rect::from_min_size(pos2(x, ym - 18.0), vec2(36.0, 36.0)), Genre::Icone, has_subs && m.subs_on, inv, "", Some(Icon::Subs), tip, &p);
-        if !m.st_pistes.is_empty() {
-            let menu = Popup::menu(&rst).show(|ui| {
-                ui.set_min_width(200.0);
-                if ui.selectable_label(!has_subs || !m.subs_on, tr!("Sans sous-titres")).clicked() {
-                    m.subs_on = false;
-                }
-                for (f, n) in &m.st_pistes {
-                    if ui.selectable_label(m.subs_on && m.st_choix == Some(*f), n).clicked() {
-                        acts.push(Act::SousTitres(*f));
-                    }
-                }
-                let fichier = if m.st_choix.is_none() { m.subs.as_ref() } else { m.st_fichier.as_ref() }.map(|s| s.0.clone());
-                if let Some(n) = fichier
-                    && ui.selectable_label(m.subs_on && m.st_choix.is_none(), n).clicked() {
-                        m.subs_on = true;
-                        if m.st_choix.take().is_some() {
-                            (m.subs, m.st_lu) = (m.st_fichier.take(), None);
-                        }
-                    }
-                if ui.selectable_label(false, tr!("Charger un fichier…")).clicked() {
-                    acts.push(Act::LoadSubs);
-                }
-            });
-            cuts.extend(menu.map(|r| r.response.rect));
-        } else if rst.clicked() {
-            if has_subs {
-                m.subs_on = !m.subs_on;
-            } else {
-                acts.push(Act::LoadSubs);
-            }
-        }
-        x += 42.0;
-        if !m.pistes.is_empty() {
-            let r = btn(ui, "pistes", Rect::from_min_size(pos2(x, ym - 18.0), vec2(36.0, 36.0)), Genre::Icone, false, inv, "", Some(Icon::Audio), tr!("Piste audio"), &p);
-            x += 42.0;
-            let menu = Popup::menu(&r).show(|ui| {
-                ui.set_min_width(200.0);
-                for (i, t) in m.pistes.iter().enumerate() {
-                    if ui.selectable_label(t.active, &t.nom).clicked() {
-                        acts.push(Act::Piste(i));
-                    }
-                }
-            });
-            cuts.extend(menu.map(|r| r.response.rect));
-        }
-        x = vitesse_volume(ui, x, ym, pl, inv, &p);
-        let _ = x;
-        let (lab, info) = choix.iter().find(|c| c.0 == extrait).or(choix.first()).map(|c| (c.1.clone(), c.2.clone())).unwrap_or_default();
-        let (fr, go, zr) = self.format_et_action(ui, la.x1, ym, inv, &lab, &tr!("Format de l'extrait : {f}", f = info), tr!("Extraire"), Icon::Scissors, tr!("Enregistrer l'extrait à côté (Ctrl+S)"), 116.0);
-        if let Some(r) = menu_extrait(&fr, &choix, extrait, acts) {
-            cuts.push(r);
-        }
-        if go {
-            acts.push(Act::Extract);
-        }
-        let cap = Rect::from_min_size(pos2(zr.left() - 44.0, ym - 18.0), vec2(36.0, 36.0));
-        if btn(ui, "capture", cap, Genre::Icone, false, inv, "", Some(Icon::Camera), tr!("Capturer l'image (C)"), &p).clicked() {
-            acts.push(Act::Capture);
-        }
-        // seul un menu ouvert (format) peut passer sur la vidéo : il est découpé
-        self.occl.extend(cuts);
-    }
-
-    // ---------- Image : la photo entière, nette, sur sa propre version floue ----------
-
-    fn a_image(&mut self, ui: &mut Ui, la: &La, chrome: bool, nb: &[PathBuf], pos: Option<usize>, acts: &mut Vec<Act>) {
-        let p = self.pal;
-        let inv = self.inv();
-        let (dossier, titre, ext, size, modified) = {
-            let t = &self.tabs[self.active];
-            (Self::dossier_de(&t.path), Self::stem(&t.path), kind::ext(&t.path), t.size, t.modified)
-        };
-        let ir = if la.large() {
-            Rect::from_min_max(pos2((la.x1 - 704.0 * la.k).max(la.x0 + 400.0 * la.k), la.y(92.0)), pos2(la.x1, la.y(488.0)))
-        } else {
-            Rect::from_min_max(pos2(la.x0, la.y(220.0)), pos2(la.x1, la.y(488.0)))
-        };
-        let (zoom, full, dims, dirty, frames) = {
-            let View::Image(v) = &mut self.tabs[self.active].view else { return };
-            let z = image_canvas(ui, ir, v, &p, None, true);
-            (z, v.full, v.dims(), !v.history.is_empty(), v.frames)
-        };
-        if !chrome {
-            return;
-        }
-        let ic = self.icones_haut(ui, la, inv, acts, true);
-        self.onglets(ui, la, ic.left() - 20.0, acts);
-        let mut infos = vec![ext.to_uppercase()];
-        if dims.0 > 0 {
-            infos.push(format!("{} × {}", dims.0, dims.1));
-            infos.push(format!("{} Mpx", kind::dec(format!("{:.1}", (dims.0 as f64 * dims.1 as f64) / 1e6))));
-        }
-        if frames > 1 {
-            infos.push(tr!("{n} image|{n} images", n = frames));
-        }
-        infos.push(kind::human_size(size));
-        let max_w = if la.large() { ir.left() - la.x0 - 30.0 } else { la.x1 - la.x0 - 180.0 };
-        let h = self.entete(ui, la, &dossier, &titre, 66.0, max_w, &infos);
-        if let Some((d, hr)) = date_heure(modified).filter(|_| la.large()) {
-            texte(ui, pos2(la.x0, h.bottom() + 30.0 * la.sy), Align2::LEFT_TOP, &format!("{d}  {hr}"), mono(13.0), p.muted);
-        }
-        if let Some(z) = zoom {
-            texte(ui, pos2(ir.left() - 14.0, z.1.bottom()), Align2::RIGHT_BOTTOM, &tr!("{p} %", p = format!("{:.0}", z.0 * 100.0)), mono(13.0), p.muted);
-        }
-        // bande du dossier : vraies proportions ; les fichiers qui ne sont pas des images sont
-        // des fiches (icône, extension)
-        if full {
-            self.assurer_planche(ui.ctx(), nb, pos);
-        }
-        let strip_y = la.y(532.0);
-        let strip_h = (70.0 * la.sy).clamp(44.0, 96.0);
-        self.bande(ui, la.x0, la.x1, strip_y, strip_h, nb, pos, acts);
-        // bas : position, outils, conversion
-        let total = nb.len().max(1);
-        let cpt = if nb.is_empty() {
-            Rect::from_min_size(pos2(la.x0, la.y(748.0) - 90.0 * la.k), vec2(60.0 * la.k, 90.0 * la.k))
-        } else {
-            self.compteur(ui, la, la.y(748.0), &format!("{}", pos.map_or(1, |i| i + 1)), 96.0, &format!("/ {total}"))
-        };
-        let ym = cpt.center().y + 6.0;
-        let mut x = cpt.right() + 120.0 * la.k;
-        let ico = |ui: &Ui, x: &mut f32, id: &str, ic: Icon, info: &str| -> bool {
-            let r = Rect::from_min_size(pos2(*x, ym - 18.0), vec2(36.0, 36.0));
-            *x += 42.0;
-            btn(ui, id, r, Genre::Icone, false, inv, "", Some(ic), info, &p).clicked()
-        };
-        if ico(ui, &mut x, "prec", Icon::ArrowLeft, tr!("Fichier précédent (←)")) {
-            acts.push(Act::Neighbour(-1));
-        }
-        if ico(ui, &mut x, "suiv", Icon::ArrowRight, tr!("Fichier suivant (→)")) {
-            acts.push(Act::Neighbour(1));
-        }
-        x += 22.0;
-        if ico(ui, &mut x, "rotg", Icon::RotL, tr!("Pivoter à gauche (Maj+R)")) {
-            acts.push(Act::Edit("Pivoter à gauche"));
-        }
-        if ico(ui, &mut x, "rotd", Icon::RotR, tr!("Pivoter à droite (R)")) {
-            acts.push(Act::Edit("Pivoter à droite"));
-        }
-        if ico(ui, &mut x, "mir", Icon::FlipH, tr!("Miroir horizontal")) {
-            acts.push(Act::Edit("Miroir horizontal"));
-        }
-        if nb.len() > 1 && ico(ui, &mut x, "cmp", Icon::Half, tr!("Comparer à une autre image (M)")) {
-            acts.push(Act::Comparer);
-        }
-        if ico(ui, &mut x, "rog", Icon::Crop, tr!("Rogner (T : table)")) {
-            acts.push(Act::Crop);
-        }
-        let rr = Rect::from_min_size(pos2(x, ym - 18.0), vec2(36.0, 36.0));
-        x += 42.0;
-        let resp = btn(ui, "taille", rr, Genre::Icone, false, inv, "", Some(Icon::Resize), tr!("Redimensionner"), &p);
-        menu_taille(&resp, acts);
-        if dirty {
-            x += 22.0;
-            if ico(ui, &mut x, "annuler", Icon::Undo, tr!("Annuler (Ctrl+Z)")) {
-                acts.push(Act::Undo);
-            }
-            if ico(ui, &mut x, "enreg", Icon::Save, tr!("Enregistrer une copie (Ctrl+S) · Ctrl+Maj+S : remplacer l'original")) {
-                acts.push(Act::Save(false));
-            }
-        }
-        let _ = x;
-        self.a_convertir(ui, la.x1, ym, inv, acts);
-    }
-
-    /// Bouton de format de conversion + « Convertir » (A, image et documents).
-    fn a_convertir(&mut self, ui: &Ui, x1: f32, ym: f32, inv: bool, acts: &mut Vec<Act>) -> Rect {
-        let Some(t) = self.tabs.get(self.active) else { return Rect::NOTHING };
-        let (k, ext) = (t.kind, kind::ext(&t.path));
-        let targets = convert::targets(k, &ext);
-        if targets.is_empty() {
-            return Rect::NOTHING;
-        }
-        if self.target.is_none_or(|x| !targets.contains(&x)) {
-            self.target = targets.first().copied();
-        }
-        let Some(tg) = self.target else { return Rect::NOTHING };
-        let busy = self.job.is_some();
-        let (fr, go, zone) = self.format_et_action(ui, x1, ym, inv, tg.label(), &tr!("Format : {f}", f = targets.iter().map(|t| t.label()).collect::<Vec<_>>().join(", ")), tr!("Convertir"), Icon::Convert, tr!("Convertir (à côté de l'original)"), 128.0);
-        let mut z = zone;
-        if let Some(r) = menu_formats(&fr, &targets, tg, k, acts) {
-            z = z.union(r);
-        }
-        if go && !busy {
-            acts.push(Act::Convert);
-        }
-        z
-    }
-
-    // ---------- Documents : la page lue, pleine hauteur ----------
-
-    fn a_document(&mut self, ui: &mut Ui, la: &La, chrome: bool, nb: &[PathBuf], pos: Option<usize>, acts: &mut Vec<Act>) {
-        let p = self.pal;
-        let inv = self.inv();
-        let ec = la.ec;
-        // double page : toute la largeur jusqu'au bord (sans la liste du dossier), entre les
-        // icônes du haut et le bouton Convertir
-        let double = matches!(&self.tabs[self.active].view, View::Pdf(v) if v.double);
-        let liste_w = if la.large() && !double { 190.0 } else { 0.0 };
-        let gauche = if ec.width() >= 900.0 { la.x0 + 380.0 * la.k.min(1.0) } else { la.x0 };
-        // fenêtre étroite : pas de colonne à gauche, la page commence sous le titre
-        let haut = if gauche <= la.x0 { la.y(230.0) } else if double { la.y(40.0) + 48.0 } else { ec.top() + 24.0 };
-        let col = Rect::from_min_max(pos2(gauche, haut), pos2(la.x1 - liste_w - if liste_w > 0.0 { 40.0 } else { 0.0 }, ec.bottom() - if gauche > la.x0 && !double { 24.0 } else { 90.0 }));
-        let (dossier, titre, ext, size) = {
-            let t = &self.tabs[self.active];
-            (Self::dossier_de(&t.path), Self::stem(&t.path), kind::ext(&t.path), t.size)
-        };
-        let mut infos = vec![ext.to_uppercase()];
-        let mut pages = (0u32, 0u32);
-        {
-            let hist = &mut self.s.search_history;
-            match &mut self.tabs[self.active].view {
-                View::Pdf(v) => {
-                    pdf_pages(ui, col, v, &p, true);
-                    pages = (v.page, v.pages);
-                    if v.pages > 0 {
-                        infos.push(tr!("{n} page|{n} pages", n = v.pages));
-                    }
-                    if let Some((w, h)) = v.sizes.first() {
-                        infos.push(format_papier(*w, *h));
-                    }
-                }
-                View::Docx(b) => {
-                    infos.push(tr!("{n} mot|{n} mots", n = docx::word_count(b)));
-                    docx_page(ui, col, b, &p);
-                    self.nets.push(col);
-                }
-                View::DocxLoading(_) => {
-                    texte(ui, col.center(), Align2::CENTER_CENTER, tr!("Ouverture du document…"), f(15.0), p.muted);
-                }
-                View::Attente(_) => {
-                    texte(ui, col.center(), Align2::CENTER_CENTER, tr!("Ouverture de l'archive…"), f(15.0), p.muted);
-                }
-                View::Cbz(v) => {
-                    image_canvas(ui, col, &mut v.img, &p, None, false);
-                    pages = (v.page as u32, v.pages.len() as u32);
-                    infos.push(tr!("{n} page|{n} pages", n = v.pages.len()));
-                }
-                _ => {}
-            }
-            let _ = hist;
-        }
-        infos.push(kind::human_size(size));
-        if !chrome {
-            return;
-        }
-        let cbz = matches!(self.tabs[self.active].view, View::Cbz(_));
-        let ic = self.icones_haut(ui, la, inv, acts, !cbz);
-        self.onglets(ui, la, (ic.left() - 20.0).min(col.left() - 20.0).max(la.x0 + 200.0), acts);
-        let left_w = if gauche > la.x0 { gauche - la.x0 - 30.0 } else { la.x1 - la.x0 - 200.0 };
-        self.entete(ui, la, &dossier, &titre, 66.0, left_w, &infos);
-        if liste_w > 0.0 {
-            self.liste(ui, la.x1 - liste_w, la.x1, la.y(104.0), 9, nb, pos, acts);
-        }
-        let is_pdf = matches!(self.tabs[self.active].view, View::Pdf(_));
-        if is_pdf && gauche > la.x0 {
-            // recherche (Ctrl+F) et bande des pages
-            let ys = la.y(196.0);
-            let hist = &mut self.s.search_history;
-            let View::Pdf(v) = &mut self.tabs[self.active].view else { return };
-            let hits = pdf_find(ui, Rect::from_min_size(pos2(la.x0, ys - 4.0), vec2(left_w, 30.0)), v, &p, hist, inv);
-            let (pw, ph, g) = (40.0, 56.0, 12.0);
-            let cols = (((left_w + g) / (pw + g)) as u32).clamp(2, 6);
-            let y_grid = ys + 44.0;
-            // au-dessus des deux rangées de boutons et du numéro de page
-            let y_fin = la.y(748.0) - 160.0 * la.k - 132.0;
-            let y_max = y_fin + 26.0;
-            if v.som_open && y_fin > y_grid + 50.0 {
-                let r = Rect::from_min_max(pos2(la.x0, y_grid), pos2(la.x0 + left_w, y_fin));
-                self.hab.marquer(ui.ctx(), r.expand(10.0), 10.0);
-                sommaire(ui, r, v, &p);
-            }
-            let rows = (((y_max - y_grid) / (ph + 26.0)).floor() as u32).clamp(0, 4);
-            let n = if v.som_open { 0 } else { (cols * rows).min(v.pages) };
-            let start = if n == 0 { 0 } else { v.page.saturating_sub(n / 2).min(v.pages - n) };
-            for j in 0..n {
-                let i = start + j;
-                let (cx, cy) = (j % cols, j / cols);
-                let r = Rect::from_min_size(pos2(la.x0 + cx as f32 * (pw + g), y_grid + cy as f32 * (ph + 26.0)), vec2(pw, ph));
-                match v.mini.get(&i) {
-                    Some(t) => {
-                        ui.painter().image(t.id(), r, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
-                    }
-                    None => {
-                        ui.painter().rect_filled(r, cr(1.0), papier(v.teinte));
-                        if !v.pending.contains(&(i, MINI_PAGE)) {
-                            v.pending.insert((i, MINI_PAGE));
-                            let _ = v.w.req.send((i, MINI_PAGE));
-                        }
-                    }
-                }
-                if v.ligne(v.page) == v.ligne(i) {
-                    ui.painter().rect_stroke(r.expand(4.0), cr(4.0), Stroke::new(2.0, p.accent), egui::StrokeKind::Inside);
-                }
-                if hits.contains(&i) {
-                    ui.painter().rect_filled(Rect::from_min_size(pos2(r.left(), r.bottom() + 6.0), vec2(pw, 2.5)), CornerRadius::ZERO, p.accent);
-                }
-                let resp = ui.interact(r, egui::Id::unique(("pg", i)), Sense::click());
-                if resp.clicked() {
-                    v.scroll_to = Some(i);
-                }
-                resp.on_hover_text(tr!("page {p}", p = i + 1));
-            }
-        }
-        if cbz {
-            let cpt = self.compteur(ui, la, la.y(748.0), &format!("{}", pages.0 + 1), 120.0, &format!("/ {}", pages.1));
-            if gauche > la.x0 {
-                let a = Rect::from_min_size(pos2(la.x0, cpt.top() - 58.0), vec2(36.0, 36.0));
-                let b = a.translate(vec2(42.0, 0.0));
-                self.verre(ui, a.union(b), 4.0);
-                if btn(ui, "pprec", a, Genre::Icone, false, inv, "", Some(Icon::ArrowLeft), tr!("Page précédente (←)"), &p).clicked() {
-                    acts.push(Act::PageCbz(-1));
-                }
-                if btn(ui, "psuiv", b, Genre::Icone, false, inv, "", Some(Icon::ArrowRight), tr!("Page suivante (→)"), &p).clicked() {
-                    acts.push(Act::PageCbz(1));
-                }
-            }
-            return;
-        }
-        // bas à gauche : page d'affiche et navigation ; bas à droite : conversion
-        let ymb = ec.bottom() - 56.0 * la.sy.min(1.0);
-        if is_pdf {
-            let cpt = self.compteur(ui, la, la.y(748.0), &format!("{}", pages.0 + 1), 120.0, &format!("/ {}", pages.1));
-            if gauche <= la.x0 {
-                // fenêtre étroite : la navigation passe par le clavier (← →, Ctrl+F, + −)
-                self.a_convertir(ui, la.x1, ymb, inv, acts);
-                return;
-            }
-            let ym = cpt.top() - 42.0;
-            self.verre(ui, Rect::from_min_size(pos2(la.x0, ym - 60.0), vec2(262.0, 78.0)), 6.0);
-            let mut x = la.x0;
-            let View::Pdf(v) = &mut self.tabs[self.active].view else { return };
-            let ico = |ui: &Ui, x: &mut f32, id: &str, ic: Icon, actif: bool, info: &str| -> bool {
-                let r = Rect::from_min_size(pos2(*x, ym - 18.0), vec2(36.0, 36.0));
-                *x += 42.0;
-                btn(ui, id, r, Genre::Icone, actif, inv, "", Some(ic), info, &p).clicked()
-            };
-            if ico(ui, &mut x, "pprec", Icon::ArrowLeft, false, tr!("Page précédente (←)")) {
-                v.tourner(false);
-            }
-            if ico(ui, &mut x, "psuiv", Icon::ArrowRight, false, tr!("Page suivante (→)")) {
-                v.tourner(true);
-            }
-            x += 22.0;
-            if ico(ui, &mut x, "cherche", Icon::Search, v.find_open, tr!("Rechercher (Ctrl+F)")) {
-                v.find_open = !v.find_open;
-                v.focus_find = v.find_open;
-            }
-            if ico(ui, &mut x, "copie", Icon::Copy, false, tr!("Copier le texte de la page")) {
-                v.copy_page = Some(v.page);
-            }
-            let zr = Rect::from_min_size(pos2(x + 8.0, ym - 16.0), vec2(64.0, 32.0));
-            let z = btn(ui, "zoom", zr, Genre::Secondaire, false, inv, &tr!("{p} %", p = format!("{:.0}", v.zoom * 100.0)), None, tr!("Zoom (+ / −, Ctrl + molette) · clic : 100 %"), &p);
-            if z.clicked() {
-                v.zoom = 1.0;
-            }
-            // rangée du dessus : sommaire, double page, teinte de lecture
-            let mut x = la.x0;
-            let ico = |ui: &Ui, x: &mut f32, id: &str, ic: Icon, actif: bool, info: &str| -> bool {
-                let r = Rect::from_min_size(pos2(*x, ym - 60.0), vec2(36.0, 36.0));
-                *x += 42.0;
-                btn(ui, id, r, Genre::Icone, actif, inv, "", Some(ic), info, &p).clicked()
-            };
-            if ico(ui, &mut x, "sommaire", Icon::ListView, v.som_open, tr!("Sommaire")) {
-                v.som_open = !v.som_open;
-            }
-            if ico(ui, &mut x, "double", Icon::Panel, v.double, tr!("Deux pages côte à côte")) {
-                self.s.pdf_double = !self.s.pdf_double;
-            }
-            let t = super::commands::teintes();
-            let n = self.s.pdf_teinte as usize % t.len();
-            if ico(ui, &mut x, "teinte", t[n].1, n > 0, &tr!("{t} · clic : changer", t = t[n].0)) {
-                self.s.pdf_teinte = ((n + 1) % t.len()) as u8;
-            }
-        }
-        self.a_convertir(ui, la.x1, ymb, inv, acts);
-    }
-
-    // ---------- Archive : son contenu ----------
-
-    fn a_zip(&mut self, ui: &mut Ui, la: &La, chrome: bool, acts: &mut Vec<Act>) {
-        let p = self.pal;
-        let inv = self.inv();
-        let t = &self.tabs[self.active];
-        let (dossier, titre, ext, size) = (Self::dossier_de(&t.path), t.name(), kind::ext(&t.path).to_uppercase(), t.size);
-        let ic = self.icones_haut(ui, la, inv, acts, false);
-        self.onglets(ui, la, ic.left() - 20.0, acts);
-        let mut infos = vec![ext, kind::human_size(size)];
-        if let View::Zip(z) = &t.view {
-            infos.push(tr!("{n} fichier|{n} fichiers", n = z.len()));
-            infos.push(tr!("{t} une fois décompressé", t = kind::human_size(z.iter().map(|e| e.taille).sum())));
-        }
-        let h = if chrome { self.entete(ui, la, &dossier, &titre, 44.0, la.x1 - la.x0 - 200.0, &infos) } else { Rect::from_min_size(la.ec.min, vec2(0.0, 30.0)) };
-        let zone = Rect::from_min_max(pos2(la.x0 - 12.0, h.bottom() + 22.0), pos2(la.x1 + 12.0, la.ec.bottom() - 32.0));
-        Self::panneau_texte(&self.hab, ui, zone);
-        match &self.tabs[self.active].view {
-            View::Zip(z) => liste_zip(ui, zone.shrink2(vec2(12.0, 10.0)), z, &p),
-            _ => {
-                texte(ui, zone.center(), Align2::CENTER_CENTER, tr!("Ouverture de l'archive…"), f(15.0), p.muted);
-            }
-        }
-    }
-
-    // ---------- Texte et code ----------
-
-    fn a_texte(&mut self, ui: &mut Ui, la: &La, chrome: bool, acts: &mut Vec<Act>) {
-        let p = self.pal;
-        let inv = self.inv();
-        let ec = la.ec;
-        let (dossier, titre, ext, size) = {
-            let t = &self.tabs[self.active];
-            (Self::dossier_de(&t.path), t.name(), kind::ext(&t.path), t.size)
-        };
-        let ic = self.icones_haut(ui, la, inv, acts, true);
-        self.onglets(ui, la, ic.left() - 20.0, acts);
-        let (lines, enc, dirty, truncated) = match &self.tabs[self.active].view {
-            View::Text(v) => (v.text.lines().count(), v.enc.label(), v.text != v.saved, v.truncated),
-            _ => (0, "UTF-8", false, false),
-        };
-        let mut infos = vec![ext.to_uppercase(), tr!("{n} ligne|{n} lignes", n = lines), enc.to_string(), kind::human_size(size)];
-        if truncated {
-            infos.push(tr!("tronqué à 8 Mo").into());
-        }
-        let h = if chrome { self.entete(ui, la, &dossier, &titre, 44.0, la.x1 - la.x0 - 200.0, &infos) } else { Rect::from_min_size(ec.min, vec2(0.0, 30.0)) };
-        let bas = ec.bottom() - 76.0 * la.sy.min(1.0);
-        let zone = Rect::from_min_max(pos2(la.x0 - 12.0, h.bottom() + 22.0), pos2(la.x1 + 12.0, bas));
-        let (base, fond) = Self::panneau_texte(&self.hab, ui, zone);
-        self.nets.push(zone);
-        {
-            let hist = &mut self.s.search_history;
-            let View::Text(v) = &mut self.tabs[self.active].view else { return };
-            ui.scope_builder(UiBuilder::new().max_rect(zone.shrink(1.0)), |ui| {
-                ui.set_clip_rect(zone.shrink(1.0));
-                let TxtV { text, lang, wrap, ed, truncated, .. } = &mut **v;
-                ed.fond = fond;
-                crate::editor::show(ui, text, lang, wrap, ed, *truncated, &base, hist);
-            });
-        }
-        if !chrome {
-            return;
-        }
-        let ym = (bas + ec.bottom()) / 2.0;
-        let z = self.a_convertir(ui, la.x1, ym, inv, acts);
-        if dirty {
-            let r = Rect::from_min_size(pos2(z.left() - 136.0, ym - 18.0), vec2(128.0, 36.0));
-            if btn(ui, "enreg", r, Genre::Secondaire, false, inv, tr!("Enregistrer"), Some(Icon::Save), tr!("Enregistrer (Ctrl+S) · l'original est gardé 30 jours dans Documents › Viewer › Sauvegardes"), &p).clicked() {
-                acts.push(Act::Save(true));
-            }
-        }
-    }
-
     /// L1 : barre « chercher une phrase » (vidéo), au-dessus de la vidéo.
     pub(super) fn subs_find(&mut self, ctx: &egui::Context) {
         let p = self.pal;
@@ -1683,13 +773,13 @@ impl App {
 }
 
 /// Couleur du papier d'une page PDF dans cette teinte de lecture.
-fn papier(teinte: u8) -> Color32 {
+pub(super) fn papier(teinte: u8) -> Color32 {
     let [r, g, b] = crate::pdf::TEINTES[teinte as usize % crate::pdf::TEINTES.len()].1;
     Color32::from_rgb(r, g, b)
 }
 
 /// Sommaire d'un PDF : titres en retrait selon leur niveau, celui de la page lue en accent.
-fn sommaire(ui: &mut Ui, r: Rect, v: &mut PdfV, p: &Palette) {
+pub(super) fn sommaire(ui: &mut Ui, r: Rect, v: &mut PdfV, p: &Palette) {
     let Some(s) = &v.som else {
         texte(ui, r.left_top() + vec2(0.0, 6.0), Align2::LEFT_TOP, tr!("Lecture du sommaire…"), f(13.0), p.muted);
         return;
@@ -1753,10 +843,6 @@ pub(super) fn liste_zip(ui: &mut Ui, r: Rect, z: &[crate::archive::Entree], p: &
 // Pièces partagées par A et B
 // ---------------------------------------------------------------------------------------------
 
-fn pl_time(t: &mut Tab) -> f64 {
-    t.player().map(|p| p.time()).unwrap_or(0.0)
-}
-
 /// Format du papier d'une page PDF (« A4 », sinon en mm) ; Windows.Data.Pdf donne la taille en
 /// DIP (1/96 de pouce).
 pub(super) fn format_papier(w: f32, h: f32) -> String {
@@ -1783,7 +869,7 @@ pub(super) fn boucle(pl: &mut Player, sel: &(Option<f64>, Option<f64>), on: bool
 /// Crochets de l'extrait : traits pleins, temps au-dessus, durée au milieu. Sans coupe, des
 /// crochets discrets aux deux bouts (à rapprocher pour couper).
 #[allow(clippy::too_many_arguments)]
-fn crochets(ui: &Ui, xi: f32, xo: f32, yh: f32, yb: f32, coupe: bool, a: f64, b: f64, acc: Color32, doux: Color32) {
+pub(super) fn crochets(ui: &Ui, xi: f32, xo: f32, yh: f32, yb: f32, coupe: bool, a: f64, b: f64, acc: Color32, doux: Color32) {
     let c = if coupe { acc } else { doux.gamma_multiply(0.7) };
     for (xx, t, dx) in [(xi, a, 1.0), (xo, b, -1.0)] {
         ui.painter().vline(xx, yh..=yb, Stroke::new(1.5, c));
@@ -1859,46 +945,6 @@ pub(super) fn glisser(ui: &Ui, id: &str, zone: Rect, x0: f32, x1: f32, pl: &mut 
     }
 }
 
-/// Précédent, −10 s, lecture, +10 s, suivant. Renvoie la position après la rangée.
-pub(super) fn transport_base(ui: &Ui, mut x: f32, ym: f32, pl: &mut Player, inv: bool, p: &Palette, acts: &mut Vec<Act>) -> f32 {
-    let ico = |ui: &Ui, x: &mut f32, id: &str, ic: Icon, info: &str| -> bool {
-        let r = Rect::from_min_size(pos2(*x, ym - 18.0), vec2(36.0, 36.0));
-        *x += 42.0;
-        btn(ui, id, r, Genre::Icone, false, inv, "", Some(ic), info, p).clicked()
-    };
-    if ico(ui, &mut x, "prec", Icon::StepBack, tr!("Fichier précédent (PgPréc)")) {
-        acts.push(Act::Neighbour(-1));
-    }
-    if ico(ui, &mut x, "m10", Icon::Back10, tr!("−10 s (J)")) {
-        pl.seek(pl.time() - 10.0);
-    }
-    let rp = Rect::from_min_size(pos2(x + 4.0, ym - 26.0), vec2(52.0, 52.0));
-    let (ic, info) = if pl.playing() { (Icon::Pause, tr!("Pause (Espace)")) } else { (Icon::Play, tr!("Lecture (Espace)")) };
-    if btn(ui, "lecture", rp, Genre::Principal, false, inv, "", Some(ic), info, p).clicked() {
-        pl.toggle();
-    }
-    x += 66.0;
-    if ico(ui, &mut x, "p10", Icon::Fwd10, tr!("+10 s (L)")) {
-        pl.seek(pl.time() + 10.0);
-    }
-    if ico(ui, &mut x, "suiv", Icon::Next, tr!("Fichier suivant (PgSuiv)")) {
-        acts.push(Act::Neighbour(1));
-    }
-    x
-}
-
-/// Rangée de lecture du son : base, boucle, vitesse, volume.
-#[allow(clippy::too_many_arguments)]
-fn transport(ui: &Ui, x: f32, ym: f32, pl: &mut Player, loop_sel: &mut bool, inv: bool, p: &Palette, _video: bool, acts: &mut Vec<Act>) -> f32 {
-    let mut x = transport_base(ui, x, ym, pl, inv, p, acts) + 22.0;
-    let info = if *loop_sel { tr!("Boucle sur l'extrait : activée") } else { tr!("Boucle sur l'extrait : désactivée") };
-    if btn(ui, "boucle", Rect::from_min_size(pos2(x, ym - 18.0), vec2(36.0, 36.0)), Genre::Icone, *loop_sel, inv, "", Some(Icon::Loop), info, p).clicked() {
-        *loop_sel = !*loop_sel;
-    }
-    x += 42.0;
-    vitesse_volume(ui, x, ym, pl, inv, p)
-}
-
 /// Vitesse (clic : plus vite, clic droit : moins vite, double-clic : 1×) et volume.
 pub(super) fn vitesse_volume(ui: &Ui, mut x: f32, ym: f32, pl: &mut Player, inv: bool, p: &Palette) -> f32 {
     let label = format!("{}×", kind::dec(pl.rate.to_string()));
@@ -1914,6 +960,11 @@ pub(super) fn vitesse_volume(ui: &Ui, mut x: f32, ym: f32, pl: &mut Player, inv:
         pl.set_rate(RATES[(cur + RATES.len() - 1) % RATES.len()]);
     }
     x += 70.0;
+    volume(ui, x, ym, pl, p)
+}
+
+/// Volume : icône (couper le son) et réglette. Renvoie la position après.
+pub(super) fn volume(ui: &Ui, x: f32, ym: f32, pl: &mut Player, p: &Palette) -> f32 {
     let muted = pl.volume <= 0.001;
     let lvl = if muted { 0 } else { ((pl.volume * 3.0).ceil() as u8).clamp(1, 3) };
     let ri = Rect::from_center_size(pos2(x + 8.0, ym), vec2(26.0, 26.0));
@@ -1931,34 +982,6 @@ pub(super) fn vitesse_volume(ui: &Ui, mut x: f32, ym: f32, pl: &mut Player, inv:
     }
     vr.on_hover_text(tr!("Volume (↑ ↓)"));
     x + 110.0
-}
-
-/// Menu des formats d'extrait. Renvoie la zone du menu ouvert.
-fn menu_extrait(fr: &Response, choix: &[(Extrait, String, String)], cur: Extrait, acts: &mut Vec<Act>) -> Option<Rect> {
-    Popup::menu(fr)
-        .show(|ui| {
-            ui.set_min_width(220.0);
-            for (e, lab, detail) in choix {
-                if ui.selectable_label(*e == cur, format!("{lab}  ·  {detail}")).clicked() {
-                    acts.push(Act::Extrait(*e));
-                }
-            }
-        })
-        .map(|r| r.response.rect)
-}
-
-/// Menu des formats de conversion. Renvoie la zone du menu ouvert.
-fn menu_formats(fr: &Response, targets: &[Target], cur: Target, k: Kind, acts: &mut Vec<Act>) -> Option<Rect> {
-    Popup::menu(fr)
-        .show(|ui| {
-            ui.set_min_width(240.0);
-            for t in targets {
-                if ui.selectable_label(*t == cur, format!("{}  ·  {}", t.label(), t.hint(k))).clicked() {
-                    acts.push(Act::Target(*t));
-                }
-            }
-        })
-        .map(|r| r.response.rect)
 }
 
 /// Menu « Redimensionner ».
@@ -2072,6 +1095,7 @@ pub(super) fn image_canvas(ui: &mut Ui, area: Rect, v: &mut ImgV, p: &Palette, r
         v.zoom = Some((v.zoom.unwrap_or(fit) * (1.0 + scroll * 0.002)).clamp(0.02, 16.0));
     }
     let scale = v.zoom.unwrap_or(fit);
+    v.echelle = scale;
     let size = vec2(iw * scale, ih * scale);
     let mut out = None;
     ui.scope_builder(UiBuilder::new().max_rect(area), |ui| {
