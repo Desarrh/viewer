@@ -14,7 +14,7 @@ Small single `.exe` (~16 MB), instant start-up, no runtime to install, no ffmpeg
 >
 > *En français : l'interface suit le format régional de Windows ; elle se change dans Ctrl+K › Réglages.*
 
-**Two ways to look at a file** (v0.6): **A, to watch** (default) — no panels, the content sits on your desktop picture (or on a blurred copy of the photo or video itself), with the file name in large type, the folder's files on the right and the controls below; **B, to edit** (`T`) — a large preview with handle-based cropping, a tool column, *Convert* and a contact sheet of the folder. *Settings* (`Ctrl+K`) choose the theme (dark, light or like Windows), the background, and the glass opacity and blur.
+**A sober layout** (v0.15): a thin top bar (file name, *⋯* menu, full screen, side panel), the content, and a bottom bar with only what the file needs (pages, zoom, playback). The **side panel** (`P`) holds tabs that depend on the file: *Folder*, *Pages*, *Tools*, *Extract*, *Convert*, *Info*. The *Workshop* (`T`) keeps a large preview with handle-based cropping and a contact sheet of the folder. *Settings* (`Ctrl+K`) choose the theme (dark, light or like Windows), the background, and the glass opacity and blur.
 
 ![Video trimming with the thumbnail timeline](docs/screenshots/video-trim.png)
 
@@ -50,11 +50,11 @@ Requirements: Windows 10 or 11, x64.
 
 Conversions follow a **hub graph** (inspired by ConvertX / VERT): every input decodes to a hub (raster image, PCM audio, frame sequence, document, text) and every output encodes from a hub, so available targets are derived automatically and adding a format means adding one decoder or one encoder (`src/convert.rs`).
 
-Results are saved next to the original (never overwritten) and can be **dragged** straight from the *Convert* panel (view B) into Explorer, Discord, an e-mail…
+Results are saved next to the original (never overwritten) and can be **dragged** straight from the *Convert* tab of the side panel into Explorer, Discord, an e-mail…
 
 ## Quality of life
 
-- **Clean view**: view A shows the content with its title and controls; `Tab` leaves the content alone (the rest comes back when the mouse moves), `F` / F11 full screen. A playing video fills the window; its controls appear on pause or when the mouse moves.
+- **Clean view**: `Tab` leaves the content alone (the rest comes back when the mouse moves), `F` / F11 full screen. A playing video fills the window; its controls appear on pause or when the mouse moves.
 - **Single instance with tabs**: opening another file adds a tab to the running window (tab names in a line at the top; `Ctrl+Tab`, middle-click closes).
 - **Neighbour files**: `PgUp` / `PgDn` (or ← → on images) open the previous / next file of the folder.
 - **Resume**: video/audio position and PDF page are remembered; recent files on the home screen.
@@ -66,7 +66,7 @@ Results are saved next to the original (never overwritten) and can be **dragged*
 | Key | Action |
 |---|---|
 | Ctrl+K · F1 | command palette (every action, fuzzy search; *Settings*) · all shortcuts |
-| T · Esc | view B (edit, convert, contact sheet) · back to view A |
+| P · T · Esc | side panel · Workshop (crop, contact sheet) · leave the Workshop |
 | *Settings › Shortcuts* | most single-key shortcuts below can be changed |
 | Ctrl+F (video) | find a spoken line in the subtitles: blue marks on the timeline, Enter jumps to the next one |
 | N · Shift+N · E | next / previous highlight (sudden loud moments of a video longer than 20 s, orange marks) · export ±10 s around it |
