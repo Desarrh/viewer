@@ -268,9 +268,24 @@ pub struct MdView {
     pub fond: Color32,
     /// Lien cliqué à traiter par l'application
     pub link: Option<String>,
+    /// Texte cherché, en minuscules : surligné ; paragraphe à montrer, et celui choisi
+    pub cherche: String,
+    aller: Option<usize>,
+    choisi: Option<usize>,
 }
 
 impl MdView {
+    /// Paragraphes qui contiennent le texte cherché.
+    pub fn trouves(&self) -> Vec<usize> {
+        if self.cherche.is_empty() {
+            return Vec::new();
+        }
+        (0..self.blocks.len()).filter(|i| contient(&self.blocks[*i], &self.cherche)).collect()
+    }
+    /// Montre ce paragraphe.
+    pub fn aller(&mut self, i: Option<usize>) {
+        (self.aller, self.choisi) = (i, i);
+    }
     /// Le texte a changé : l'analyse est refaite après 150 ms de calme.
     pub fn touch(&mut self) {
         self.changed_at = Some(Instant::now());
@@ -281,6 +296,19 @@ impl MdView {
         if self.parsed && !self.pending && len != self.len {
             self.touch();
         }
+    }
+}
+
+/// Le bloc contient-il `q` (en minuscules) ? Un mot coupé par une mise en forme est trouvé aussi.
+fn contient(b: &Block, q: &str) -> bool {
+    let ligne = |o: &[Inl]| o.iter().map(|i| if let Inl::Run { text, .. } = i { text.as_str() } else { " " }).collect::<String>().to_lowercase().contains(q);
+    match b {
+        Block::Heading(_, o) | Block::Para(o) => ligne(o),
+        Block::Code(_, s) => s.to_lowercase().contains(q),
+        Block::Quote(v) => v.iter().any(|b| contient(b, q)),
+        Block::List(_, l) => l.iter().any(|i| i.blocks.iter().any(|b| contient(b, q))),
+        Block::Table(h, r) => std::iter::once(h).chain(r).flatten().any(|c| ligne(c)),
+        Block::Rule => false,
     }
 }
 
@@ -313,6 +341,8 @@ struct Ctx<'a> {
     link: &'a mut Option<String>,
     /// accent des liens et des cases, assombri en clair s'il se lit mal sur la page
     accent: Color32,
+    /// texte cherché, à surligner (minuscules)
+    cherche: &'a str,
 }
 
 /// Dessine le texte Markdown (analyse mise en cache dans `view`).
@@ -335,7 +365,7 @@ pub fn show(ui: &mut Ui, view: &mut MdView, text: &str, p: &Palette) {
     let code_bg = if verre { p.soft } else if p.dark { p.code } else { Color32::from_rgb(0xF1, 0xEC, 0xE0) };
     let code_fond = if verre { view.fond } else { code_bg };
     let accent = if p.dark { p.accent } else { crate::editor::assombrir(p.accent, if verre { view.fond } else { paper }) };
-    let MdView { blocks, heights, width, textures, base, link, .. } = view;
+    let MdView { blocks, heights, width, textures, base, link, cherche, aller, choisi, .. } = view;
     egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
         ui.add_space(14.0);
         ui.vertical_centered(|ui| {
@@ -351,16 +381,30 @@ pub fn show(ui: &mut Ui, view: &mut MdView, text: &str, p: &Palette) {
                         *width = inner_w;
                     }
                     let clip = ui.clip_rect();
-                    let mut cx = Ctx { p, ink, code_bg, code_fond, base: base.as_deref(), textures, link, accent };
+                    let mut cx = Ctx { p, ink, code_bg, code_fond, base: base.as_deref(), textures, link, accent, cherche };
                     for (i, b) in blocks.iter().enumerate() {
                         let top = ui.cursor().top();
                         let known = heights[i] > 0.0;
                         let h = if known { heights[i] } else { estimate(b, inner_w) };
+                        let vise = *aller == Some(i);
                         if top + h < clip.top() - 300.0 || top > clip.bottom() + 300.0 {
-                            ui.allocate_exact_size(vec2(inner_w, h), Sense::hover());
+                            let (r, _) = ui.allocate_exact_size(vec2(inner_w, h), Sense::hover());
+                            if vise {
+                                // hauteurs encore estimées : on revise une fois le bloc dessiné
+                                ui.scroll_to_rect_animation(r, Some(Align::Center), egui::style::ScrollAnimation::none());
+                                ui.ctx().request_repaint();
+                            }
                             continue;
                         }
                         let r = ui.scope(|ui| block(ui, b, &mut cx, 0));
+                        if vise {
+                            ui.scroll_to_rect_animation(r.response.rect, Some(Align::Center), egui::style::ScrollAnimation::none());
+                            *aller = None;
+                        }
+                        if !cx.cherche.is_empty() && *choisi == Some(i) {
+                            let r = r.response.rect;
+                            ui.painter().rect_filled(egui::Rect::from_min_max(egui::pos2(r.left() - 10.0, r.top()), egui::pos2(r.left() - 7.0, r.bottom() - 5.0)), 1.5, accent);
+                        }
                         heights[i] = r.response.rect.height().max(1.0);
                     }
                 });
@@ -461,22 +505,45 @@ fn percent_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+/// Découpe `t` autour de `q` (en minuscules) : (morceau, à surligner).
+fn surligner<'t>(t: &'t str, q: &str) -> Vec<(&'t str, bool)> {
+    let bas = if q.is_empty() { String::new() } else { t.to_lowercase() };
+    if q.is_empty() || bas.len() != t.len() {
+        return vec![(t, false)];
+    }
+    let (mut v, mut last) = (Vec::new(), 0);
+    for (i, _) in bas.match_indices(q) {
+        if let (Some(avant), Some(mot)) = (t.get(last..i), t.get(i..i + q.len())) {
+            v.extend([(avant, false), (mot, true)]);
+            last = i + q.len();
+        }
+    }
+    v.push((&t[last..], false));
+    v.retain(|m| !m.0.is_empty());
+    v
+}
+
 fn inline_row(ui: &mut Ui, o: &[Inl], size: f32, bold: bool, wrap: bool, cx: &mut Ctx) {
     let add = |ui: &mut Ui| {
         ui.spacing_mut().item_spacing = vec2(0.0, 3.0);
         for i in o {
             match i {
                 Inl::Run { text, bold: b, italic, strike, code, link } => {
-                    let t = rich(text, size, *b || bold, *italic, *strike, *code, if link.is_some() { cx.accent } else { cx.ink }, cx.code_bg);
-                    match link {
-                        Some(url) => {
-                            let r = ui.add(egui::Link::new(t)).on_hover_text(url.as_str());
-                            if r.clicked() {
-                                *cx.link = Some(url.clone());
-                            }
+                    for (morceau, trouve) in surligner(text, cx.cherche) {
+                        let mut t = rich(morceau, size, *b || bold, *italic, *strike, *code, if link.is_some() { cx.accent } else { cx.ink }, cx.code_bg);
+                        if trouve {
+                            t = t.background_color(cx.accent.gamma_multiply(0.35));
                         }
-                        None => {
-                            ui.label(t);
+                        match link {
+                            Some(url) => {
+                                let r = ui.add(egui::Link::new(t)).on_hover_text(url.as_str());
+                                if r.clicked() {
+                                    *cx.link = Some(url.clone());
+                                }
+                            }
+                            None => {
+                                ui.label(t);
+                            }
                         }
                     }
                 }

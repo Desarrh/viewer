@@ -198,11 +198,15 @@ pub fn hms(t: f64) -> String {
     }
 }
 
+fn est_provisoire(p: &Path) -> bool {
+    p.file_stem().is_some_and(|s| s.to_string_lossy().ends_with(".viewer-tmp"))
+}
+
 /// Fichiers voisins pris en charge dans le même dossier (tri par nom).
 pub fn neighbours(p: &Path) -> Vec<std::path::PathBuf> {
     let Some(dir) = p.parent() else { return vec![] };
     let mut v: Vec<_> = std::fs::read_dir(dir)
-        .map(|rd| rd.flatten().map(|e| e.path()).filter(|q| q.is_file() && par_defaut(q)).collect())
+        .map(|rd| rd.flatten().map(|e| e.path()).filter(|q| q.is_file() && par_defaut(q) && !est_provisoire(q)).collect())
         .unwrap_or_default();
     v.sort_by_cached_key(|q| cle_naturelle(&q.file_name().unwrap_or_default().to_string_lossy()));
     v
@@ -230,6 +234,9 @@ pub fn cle_naturelle(nom: &str) -> (Vec<(u32, String)>, String) {
     }
     (v, bas)
 }
+
+/// Marque des fichiers en cours d'écriture (« film (compressé).1.viewer-tmp.mp4 »).
+pub const PROVISOIRE: &str = "viewer-tmp";
 
 /// « nom.ext » → « nom (2).ext » si déjà pris.
 pub fn free_path(dir: &Path, stem: &str, ext: &str) -> std::path::PathBuf {

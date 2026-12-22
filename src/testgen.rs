@@ -464,7 +464,7 @@ pub fn generate(dir: &Path, big: (u32, u32, u32, u32), log: &dyn Fn(String)) {
             f
         })
         .collect();
-    ok("anime.gif", crate::convert::write_gif(&img.join("anime.gif"), frames, 24.0, &|_| {}));
+    ok("anime.gif", crate::convert::write_gif(&img.join("anime.gif"), &frames, 24.0, &|_| {}));
     ok("photo.heic", crate::wic::encode_heic(&im, &img.join("photo.heic")));
     // Audio
     let pcm = melody(16.0, 44100);

@@ -57,7 +57,7 @@ pub fn pages(p: &Path) -> Result<Vec<String>, String> {
 pub fn page(p: &Path, nom: &str) -> Result<image::RgbaImage, String> {
     let mut z = ouvrir(p)?;
     // les « \ » ont pu être changés en « / » dans la liste
-    let i = (0..z.len()).find(|i| z.name_for_index(*i).is_some_and(|n| n.is_ok_and(|n| n.replace('\\', "/") == nom))).ok_or("page introuvable")?;
+    let i = (0..z.len()).find(|i| z.name_for_index(*i).is_some_and(|n| n.is_ok_and(|n| n.replace('\\', "/") == nom))).ok_or(socle::tr!("page introuvable"))?;
     let e = z.by_index(i).map_err(|e| e.to_string())?;
     let mut b = Vec::new();
     e.take(MAX_PAGE).read_to_end(&mut b).map_err(|e| e.to_string())?;

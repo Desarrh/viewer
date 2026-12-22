@@ -56,13 +56,21 @@ pub fn parse(path: &str) -> Result<Vec<Block>, String> {
         }
     }
     let mut images: Vec<std::sync::Arc<Vec<u8>>> = Vec::new();
-    let load_img = |z: &mut zip::ZipArchive<std::fs::File>, rid: &str| -> Option<std::sync::Arc<Vec<u8>>> {
+    // une image répétée (logo, puce) n'est lue qu'une fois ; au plus 400 Mo d'images en tout
+    let (mut lues, mut total) = (std::collections::HashMap::<String, Option<std::sync::Arc<Vec<u8>>>>::new(), 0);
+    let mut load_img = |z: &mut zip::ZipArchive<std::fs::File>, rid: &str| -> Option<std::sync::Arc<Vec<u8>>> {
         let t = rels.get(rid)?;
+        if let Some(i) = lues.get(t) {
+            return i.clone();
+        }
         let path = if let Some(s) = t.strip_prefix('/') { s.to_string() } else { format!("word/{t}") };
-        let f = z.by_name(&path).ok()?;
         let mut b = Vec::new();
-        f.take(MAX_IMG + 1).read_to_end(&mut b).ok()?;
-        (b.len() as u64 <= MAX_IMG).then(|| std::sync::Arc::new(b))
+        let max = MAX_IMG.min((400 << 20) - total);
+        let ok = z.by_name(&path).is_ok_and(|f| f.take(max + 1).read_to_end(&mut b).is_ok()) && b.len() as u64 <= max;
+        total += if ok { b.len() as u64 } else { 0 };
+        let i = ok.then(|| std::sync::Arc::new(b));
+        lues.insert(t.clone(), i.clone());
+        i
     };
     let mut r = Reader::from_str(&xml);
     let mut out = Vec::new();
@@ -140,6 +148,10 @@ pub fn parse(path: &str) -> Result<Vec<Block>, String> {
                 cur.text.push_str(&s);
             }
             Event::GeneralRef(g) if in_t => {
+                if let Ok(Some(c)) = g.resolve_char_ref() {
+                    cur.text.push(c); // « &#233; », « &#xE9; »
+                    continue;
+                }
                 let n: &[u8] = g;
                 let s = match n {
                     b"amp" => "&",

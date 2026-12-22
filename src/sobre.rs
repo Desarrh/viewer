@@ -207,6 +207,9 @@ impl App {
         }
 
         self.contenu(ui, contenu, kind, epure && chrome, bas.top(), volet == Some(Volet::Extraire), acts);
+        if epure {
+            self.recherche_dessus(ui.ctx(), ec.top() + if chrome { HAUT } else { 0.0 } + 12.0);
+        }
         // vidéo en plein écran : les barres passent devant l'image, sur fond opaque
         let sur_video = epure && video;
         if chrome {
@@ -226,6 +229,24 @@ impl App {
             ui.painter().vline(rv.left(), rv.y_range(), Stroke::new(1.0, p.border));
             self.draw_volet(ui, rv, kind, v, &nb, pos, acts);
         }
+    }
+
+    /// Recherche d'un PDF en plein écran ou en vue épurée : le champ, seul, posé sur la page.
+    fn recherche_dessus(&mut self, ctx: &egui::Context, y: f32) {
+        let p = self.pal;
+        let hist = &mut self.s.search_history;
+        let View::Pdf(v) = &mut self.tabs[self.active].view else { return };
+        if !v.find_open {
+            return;
+        }
+        let a = egui::Area::new(egui::Id::unique("recherche-dessus")).order(egui::Order::Foreground).anchor(Align2::CENTER_TOP, vec2(0.0, y)).show(ctx, |ui| {
+            Frame::new().fill(p.popup).stroke(Stroke::new(1.0, p.border)).corner_radius(cr(10.0)).inner_margin(egui::Margin::symmetric(10, 6)).show(ui, |ui| {
+                let w = 380.0_f32.min(ui.ctx().content_rect().width() - 60.0);
+                let (r, _) = ui.allocate_exact_size(vec2(w, 30.0), Sense::hover());
+                pdf_find(ui, r, v, &p, hist, false);
+            });
+        });
+        self.occl.push(a.response.rect);
     }
 
     // ---------- Contenu ----------
@@ -276,7 +297,7 @@ impl App {
             }
             View::Media(m) if kind == Kind::Video => {
                 // la vidéo touche les barres : pas de marge autour
-                video_dans(ui, r, m, &p, barres_dessus.then_some(y_bas - 12.0));
+                video_dans(ui, r, m, &p, barres_dessus.then_some(y_bas - 12.0), acts);
                 let cherche = m.sfind_open;
                 if let Some(pl) = m.p.as_mut() {
                     boucle(pl, sel, m.loop_sel);
@@ -504,7 +525,7 @@ impl App {
         if btn(ui, "lecture", rp, Genre::Principal, false, false, "", Some(ic), info, &p).clicked() {
             pl.toggle();
         }
-        texte(ui, pos2(rp.right() + 14.0, y), Align2::LEFT_CENTER, &format!("{} / {}", mmss(pl.time()), mmss(dur)), mono(13.5), p.text);
+        texte(ui, pos2(rp.right() + 14.0, y), Align2::LEFT_CENTER, &format!("{} / {}", mmss(pl.time().min(dur)), mmss(dur)), mono(13.5), p.text);
         let st = video && (m.subs.is_some() || !m.st_pistes.is_empty());
         let n = st as usize + !m.pistes.is_empty() as usize;
         let mut g = Rangee { ui, p: &p, x: x1 - 112.0 - 36.0 * n as f32, y };
@@ -526,7 +547,11 @@ impl App {
         }
         let gx = g.x;
         if let Some(pl) = m.p.as_mut() {
+            let avant = pl.volume;
             volume(ui, gx, y, pl, &p);
+            if pl.volume != avant {
+                self.s.retenir_volume(pl);
+            }
         }
         self.occl.extend(cuts);
     }

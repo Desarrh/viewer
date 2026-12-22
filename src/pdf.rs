@@ -130,7 +130,7 @@ pub fn render(doc: &PdfDocument, index: u32, width: u32) -> Result<image::RgbaIm
         reader.ReadBytes(&mut buf)?;
         Ok(buf)
     };
-    let bytes = r().map_err(|e| e.message().to_string())?;
+    let bytes = r().map_err(|e| crate::convert::message(&e))?;
     image::load_from_memory(&bytes).map(|i| i.to_rgba8()).map_err(|e| e.to_string())
 }
 
@@ -151,8 +151,8 @@ pub fn page_texts(path: &str) -> Result<Vec<String>, String> {
 
 /// Exporte toutes les pages en PNG (dossier à côté du PDF).
 pub fn export_pngs(path: &str, out_dir: &std::path::Path, width: u32, progress: &dyn Fn(f32)) -> Result<usize, String> {
-    let doc = load(path).map_err(|e| e.message().to_string())?;
-    let n = doc.PageCount().map_err(|e| e.message().to_string())?;
+    let doc = load(path).map_err(|e| crate::convert::message(&e))?;
+    let n = doc.PageCount().map_err(|e| crate::convert::message(&e))?;
     std::fs::create_dir_all(out_dir).map_err(|e| e.to_string())?;
     for i in 0..n {
         let img = render(&doc, i, width)?;

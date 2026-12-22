@@ -173,6 +173,8 @@ pub struct Player {
     pub ended: bool,
     pub rate: f64,
     pub volume: f64,
+    /// Dernier niveau non nul : celui que « Muet » rend
+    pub avant: f64,
     pending_seek: Option<f64>,
 }
 
@@ -221,6 +223,7 @@ impl Player {
                 ended: false,
                 rate: 1.0,
                 volume: 1.0,
+                avant: 1.0,
                 pending_seek: None,
             })
         }
@@ -251,8 +254,8 @@ impl Player {
             } else if e == MF_MEDIA_ENGINE_EVENT_ERROR.0 {
                 self.error = Some(unsafe {
                     match self.engine.GetError() {
-                        Ok(err) => socle::tr!("Lecture impossible ({c}). Codec manquant ?", c = err.GetErrorCode()),
-                        Err(_) => socle::tr!("Lecture impossible").into(),
+                        Ok(err) => socle::tr!("codec manquant ? (code {c})", c = err.GetErrorCode()),
+                        Err(_) => socle::tr!("erreur inconnue").into(),
                     }
                 });
             } else if e == MF_MEDIA_ENGINE_EVENT_ENDED.0 {
@@ -314,6 +317,9 @@ impl Player {
     }
     pub fn set_volume(&mut self, v: f64) {
         self.volume = v.clamp(0.0, 1.0);
+        if self.volume > 0.001 {
+            self.avant = self.volume;
+        }
         unsafe {
             let _ = self.engine.SetVolume(self.volume);
         }

@@ -148,9 +148,15 @@ pub fn convertir(liste: &Liste, t: Target, sortie: &Path, opts: &Opts, av: &Avan
             let duration = if f.kind == Kind::Video { 1e9 } else { 0.0 };
             let src = Source { path: f.path.clone(), kind: f.kind, image: None, text: None, range: None, at: 0.0, duration, out_dir: Some(dir.clone()) };
             // un décodeur qui plante devient un échec de ce fichier, pas la fin du lot
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| convert::run(&src, t, opts, &|_| {}))).unwrap_or_else(|_| Err(tr!("erreur interne").into()))
+            let pas = |_| if av.annuler.load(Ordering::Relaxed) { convert::arreter() };
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| convert::run(&src, t, opts, &pas))).unwrap_or_else(|_| Err(tr!("erreur interne").into()))
         });
         match r {
+            // arrêté au milieu de ce fichier : son résultat incomplet est effacé
+            Err(_) if av.annuler.load(Ordering::Relaxed) => {
+                b.annule = true;
+                break;
+            }
             Ok(v) => {
                 b.convertis += 1;
                 for p in v {

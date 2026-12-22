@@ -27,6 +27,18 @@ impl LotDlg {
     pub(super) fn en_cours(&self) -> bool {
         self.run.is_some() && self.bilan.is_none()
     }
+
+    /// L'appli se ferme : la conversion s'arrête au milieu du fichier en cours.
+    pub(super) fn arreter(&self) {
+        if let Some(av) = &self.run {
+            av.annuler.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// Le fil de la conversion n'a pas encore rendu son bilan.
+    pub(super) fn tourne(&self) -> bool {
+        self.en_cours() && self.run.as_ref().is_some_and(|av| av.bilan.lock().is_ok_and(|b| b.is_none()))
+    }
 }
 
 fn nom(p: &Path) -> String {

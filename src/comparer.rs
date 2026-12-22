@@ -22,7 +22,7 @@ pub(super) struct Comparer {
 }
 
 /// Partie visible d'une grosse image, en pleine définition (la copie d'écran est réduite à 2560 px).
-struct Net {
+pub(super) struct Net {
     cle: (Rect, Rect),
     tex: TextureHandle,
 }
@@ -146,8 +146,6 @@ impl App {
         let marge = (0.5 / c.zoom).min(0.5);
         c.centre = pos2(c.centre.x.clamp(marge, 1.0 - marge), c.centre.y.clamp(marge, 1.0 - marge));
 
-        let calme = Duration::from_millis(120);
-        let attend = calme.saturating_sub(c.geste.elapsed());
         let mut pourcent = 0.0;
         let nom_b = c.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let taille_b = std::fs::metadata(&c.path).map_or(0, |m| m.len());
@@ -169,23 +167,7 @@ impl App {
             }
             let pt = ui.painter_at(*z);
             pt.image(tex, r, Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)), Color32::WHITE);
-            // zoom au-delà de la copie d'écran (2560 px) : la partie visible en pleine définition
-            let vis = r.intersect(*z);
-            if v.full && v.dims().0.max(v.dims().1) > 2560 && s.max_elem() * ppp > 2560.0 && vis.is_positive() {
-                let cle = (vis, r);
-                if attend.is_zero() && c.nets[i].as_ref().is_none_or(|n| n.cle != cle) {
-                    let ci = partie_nette(&v.img, vis, r, ppp);
-                    c.nets[i] = Some(Net { cle, tex: ui.ctx().load_texture(format!("net{i}"), ci, TextureOptions::LINEAR) });
-                }
-                match &c.nets[i] {
-                    Some(n) if n.cle == cle => {
-                        pt.image(n.tex.id(), vis, Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)), Color32::WHITE);
-                    }
-                    _ => ui.ctx().request_repaint_after(attend),
-                }
-            } else {
-                c.nets[i] = None;
-            }
+            dessiner_net(ui, &pt, v, &mut c.nets[i], c.geste, r, r.intersect(*z));
         }
 
         // au-dessus : nom, dimensions, poids
@@ -230,12 +212,46 @@ impl App {
     }
 }
 
+/// Image affichée dans `r` plus grande que sa copie d'écran (2560 px) : redessine la partie visible
+/// `vis` en pleine définition, 120 ms après le dernier mouvement.
+pub(super) fn dessiner_net(ui: &Ui, pt: &egui::Painter, v: &ImgV, net: &mut Option<Net>, geste: Instant, r: Rect, vis: Rect) {
+    let ppp = ui.ctx().pixels_per_point();
+    if !v.full || v.dims().0.max(v.dims().1) <= 2560 || r.size().max_elem() * ppp <= 2560.0 || !vis.is_positive() {
+        *net = None;
+        return;
+    }
+    let cle = (vis, r);
+    if net.as_ref().is_none_or(|n| n.cle != cle) {
+        let attend = Duration::from_millis(120).saturating_sub(geste.elapsed());
+        if !attend.is_zero() {
+            ui.ctx().request_repaint_after(attend);
+            return;
+        }
+        *net = Some(Net { cle, tex: ui.ctx().load_texture("net", partie_nette(&v.img, vis, r, ppp), TextureOptions::LINEAR) });
+    }
+    if let Some(n) = net {
+        pt.image(n.tex.id(), vis, Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)), Color32::WHITE);
+    }
+}
+
 /// Copie de la partie `vis` (points d'écran) d'une image affichée dans `r`, un pixel de copie par
-/// pixel d'écran. Plus proche voisin : on compare les vrais pixels.
-/// Sur le fil de l'interface, une seule fois après le geste (≈ 2 ms par million de pixels).
+/// pixel d'écran. Agrandie : les vrais pixels (plus proche voisin) ; réduite : moyenne de 4 points.
+/// Sur le fil de l'interface, une seule fois après le geste (≈ 2 à 8 ms par million de pixels).
 fn partie_nette(img: &image::RgbaImage, vis: Rect, r: Rect, ppp: f32) -> ColorImage {
     let (iw, ih) = (img.width() as usize, img.height() as usize);
     let (w, h) = (((vis.width() * ppp).round() as usize).max(1), ((vis.height() * ppp).round() as usize).max(1));
+    if iw as f32 > r.width() * ppp * 1.01 {
+        let c = partie_nette(img, vis, r, ppp * 2.0);
+        if c.size == [w * 2, h * 2] {
+            let px = (0..w * h).map(|i| {
+                let k = i / w * 2 * w * 2 + i % w * 2;
+                let q = [c.pixels[k], c.pixels[k + 1], c.pixels[k + w * 2], c.pixels[k + w * 2 + 1]];
+                let m = |f: fn(&Color32) -> u8| ((q.iter().map(|c| f(c) as u32).sum::<u32>() + 2) / 4) as u8;
+                Color32::from_rgba_premultiplied(m(Color32::r), m(Color32::g), m(Color32::b), m(Color32::a))
+            });
+            return ColorImage::new([w, h], px.collect());
+        }
+    }
     // pixel d'écran → pixel de l'image
     let colonne = |k: usize, n: usize, v0: f32, vl: f32, r0: f32, rl: f32, max: usize| ((((v0 - r0) + (k as f32 + 0.5) * vl / n as f32) / rl * max as f32) as usize).min(max - 1);
     let xs: Vec<usize> = (0..w).map(|x| colonne(x, w, vis.left(), vis.width(), r.left(), r.width(), iw) * 4).collect();

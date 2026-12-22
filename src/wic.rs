@@ -16,7 +16,8 @@ pub fn open_any(path: &std::path::Path) -> Result<image::RgbaImage, String> {
 
 /// Idem, interrompu dès que `cancel` est annulé.
 pub fn open_any_with(path: &std::path::Path, cancel: &socle::Cancel) -> Result<image::RgbaImage, String> {
-    socle::images::decode(path, cancel)
+    // les erreurs du décodeur sont en anglais et parlent de ses octets : un fichier abîmé
+    socle::images::decode(path, cancel).map_err(|e| if ["Format error", "The ", "I/O", "Failed", "failed", "unexpected"].iter().any(|d| e.starts_with(d)) { socle::tr!("fichier abîmé ou incomplet").into() } else { e })
 }
 
 #[cfg(feature = "dev")]

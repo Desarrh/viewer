@@ -22,7 +22,11 @@ mod fichiers;
 mod sobre;
 #[path = "app_b.rs"]
 mod table;
+#[cfg(test)]
+#[path = "essais.rs"]
+mod essais;
 
+use crate::retouche::{Anim, Retouche};
 use egui::{
     Align, Align2, Color32, ColorImage, CornerRadius, FontFamily, FontId, Frame, Key, Layout, Margin, Pos2, Rect, RichText, Sense, Stroke,
     TextFormat, TextureHandle, TextureOptions, Ui, Vec2, pos2, text::LayoutJob, vec2,
@@ -30,7 +34,7 @@ use egui::{
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -48,6 +52,9 @@ pub struct Settings {
     pub positions: HashMap<String, f64>,
     pub window: Option<(f32, f32)>,
     pub volume: Option<f64>,
+    /// Niveau rendu par « Muet », quand le son était coupé
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub volume_avant: Option<f64>,
     /// Mises à jour (socle) : vérification automatique, dernière vérification
     pub maj: socle::ui::maj::Reglages,
     /// Anciens réglages de mise à jour (avant la v0.13), repris une fois dans `maj`
@@ -180,6 +187,11 @@ impl Settings {
         }
         socle::settings::load(crate::app_name())
     }
+    /// Niveau sonore choisi : repris au prochain son, à la prochaine vidéo.
+    fn retenir_volume(&mut self, p: &Player) {
+        self.volume = Some(p.volume);
+        self.volume_avant = (p.volume <= 0.001).then_some(p.avant);
+    }
     pub fn save(&self) {
         if !crate::discret() {
             let _ = socle::settings::save(crate::app_name(), self);
@@ -194,7 +206,7 @@ impl Settings {
 const MINI_PAGE: u32 = 96;
 
 struct ImgV {
-    img: image::RgbaImage,
+    img: Arc<image::RgbaImage>,
     orig: (u32, u32),
     tex: Option<TextureHandle>,
     dirty: bool,
@@ -203,11 +215,16 @@ struct ImgV {
     echelle: f32,
     crop: bool,
     crop_rect: Option<(Pos2, Pos2)>,
-    undo: Vec<(image::RgbaImage, String)>,
-    history: Vec<String>,
+    /// Pour Annuler : l'image et l'animation d'avant chaque retouche (les 8 dernières)
+    undo: Vec<(Arc<image::RgbaImage>, Arc<Anim>)>,
+    /// Retouches depuis le fichier, rejouées sur chaque image d'un GIF animé à l'enregistrement
+    history: Vec<Retouche>,
+    /// Augmente à chaque retouche ou annulation ; `rev_sauve` : celle de la dernière copie faite
+    rev: u32,
+    rev_sauve: u32,
     frames: usize,
     /// GIF animé : images + durée (s) ; textures créées au premier affichage.
-    anim: Vec<(ColorImage, f32)>,
+    anim: Arc<Anim>,
     anim_tex: Vec<TextureHandle>,
     anim_t0: Instant,
     /// Chargement en arrière-plan : aperçu réduit d'abord, pleine définition ensuite
@@ -221,6 +238,9 @@ struct ImgV {
     disp: Option<ColorImage>,
     /// Petite copie (≤ 480 px) : fond flou de A sous la photo
     fond_img: Option<Arc<image::RgbaImage>>,
+    /// Très zoomée : la partie visible en pleine définition, et le dernier mouvement
+    net: Option<comparer::Net>,
+    geste: (Rect, Instant),
 }
 
 impl ImgV {
@@ -229,7 +249,7 @@ impl ImgV {
         let cancel = socle::Cancel::new(); // décodage arrêté si la vue disparaît
         ImgV {
             orig: (0, 0),
-            img: image::RgbaImage::new(1, 1),
+            img: Arc::new(image::RgbaImage::new(1, 1)),
             tex: None,
             dirty: false,
             zoom: None,
@@ -238,8 +258,10 @@ impl ImgV {
             crop_rect: None,
             undo: Vec::new(),
             history: Vec::new(),
+            rev: 0,
+            rev_sauve: 0,
             frames: 1,
-            anim: Vec::new(),
+            anim: Arc::default(),
             anim_tex: Vec::new(),
             anim_t0: Instant::now(),
             pending: Some(spawn_image_load(src, wake, cancel.clone())),
@@ -247,6 +269,8 @@ impl ImgV {
             full: false,
             disp: None,
             fond_img: None,
+            net: None,
+            geste: (Rect::NOTHING, Instant::now()),
         }
     }
 
@@ -264,10 +288,10 @@ impl ImgV {
                     }
                     ImgMsg::Full(img, disp, anim) => {
                         self.orig = img.dimensions();
-                        self.img = img;
+                        self.img = Arc::new(img);
                         self.disp = Some(disp);
                         self.frames = anim.len().max(1);
-                        self.anim = anim;
+                        self.anim = Arc::new(anim);
                         self.full = true;
                         self.dirty = true;
                     }
@@ -289,11 +313,21 @@ impl ImgV {
     fn dims(&self) -> (u32, u32) {
         if self.full { self.img.dimensions() } else { self.orig }
     }
+
+    /// Nouvelle image après une retouche ou son annulation.
+    fn remplacer(&mut self, img: Arc<image::RgbaImage>, anim: Arc<Anim>) {
+        self.disp = Some(display_copy(&img));
+        (self.img, self.anim) = (img, anim);
+        self.anim_tex.clear();
+        self.net = None;
+        self.dirty = true;
+        self.rev += 1;
+    }
 }
 
 enum ImgMsg {
     Preview(ColorImage, (u32, u32)),
-    Full(image::RgbaImage, ColorImage, Vec<(ColorImage, f32)>),
+    Full(image::RgbaImage, ColorImage, Anim),
     /// petite copie pour le fond de A, envoyée après l'image (ne la retarde pas)
     Fond(image::RgbaImage),
     Err(String),
@@ -531,7 +565,8 @@ struct Tab {
     modified: Option<std::time::SystemTime>,
     view: View,
     sel: (Option<f64>, Option<f64>),
-    confirm_close: bool,
+    /// Fermeture refusée une fois : la suivante passe (dans les 10 s)
+    confirm_close: Option<Instant>,
     /// Fichiers voisins (date du dossier, liste) pour PgPréc / PgSuiv
     nb: Option<(Option<std::time::SystemTime>, Arc<Vec<PathBuf>>)>,
 }
@@ -543,7 +578,7 @@ impl Tab {
     fn dirty(&self) -> bool {
         match &self.view {
             View::Text(t) => t.text != t.saved,
-            View::Image(i) => !i.history.is_empty(),
+            View::Image(i) => !i.history.is_empty() && i.rev != i.rev_sauve,
             _ => false,
         }
     }
@@ -574,6 +609,25 @@ struct Job {
     label: String,
     progress: Arc<AtomicU32>,
     done: Arc<Mutex<Option<Result<Vec<PathBuf>, String>>>>,
+    /// Demande d'arrêt, vue au prochain pas du travail
+    arret: Arc<AtomicBool>,
+    apres: Apres,
+}
+
+/// Suite à donner à un travail fini.
+#[derive(Clone, Copy, PartialEq)]
+enum Apres {
+    /// Montrer les fichiers produits
+    Sortie,
+    /// Image enregistrée à côté : (onglet, état enregistré)
+    Copie(u64, u32),
+    /// Original remplacé : (onglet, état enregistré, nombre de retouches écrites)
+    Original(u64, u32, usize),
+}
+
+/// Un avertissement ne vaut confirmation que pendant 10 s.
+fn averti(t: Option<Instant>) -> bool {
+    t.is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(10))
 }
 
 pub struct App {
@@ -607,7 +661,8 @@ pub struct App {
     target: Option<Target>,
     opts: Opts,
     batch: bool,
-    job: Option<Job>,
+    /// Conversions, coupes, captures et enregistrements en cours (fils)
+    jobs: Vec<Job>,
     last_out: Vec<PathBuf>,
     /// Messages éphémères (socle) : dans la barre d'état, ou en bulle en vue épurée
     pub(crate) toasts: socle::ui::Toasts,
@@ -646,7 +701,7 @@ pub struct App {
     /// Demande de fermeture (après installation d'une mise à jour)
     pub want_exit: bool,
     /// Fermeture de la fenêtre déjà refusée une fois à cause de modifications non enregistrées
-    quit_warned: bool,
+    quit_warned: Option<Instant>,
     last_disk_check: Instant,
     /// Corbeille, renommage ou leur annulation en cours (fil), et la dernière action annulable
     fich: Option<(fichiers::Op, Receiver<Result<PathBuf, String>>)>,
@@ -755,7 +810,7 @@ impl App {
             target: None,
             opts: Opts::default(),
             batch: false,
-            job: None,
+            jobs: Vec::new(),
             last_out: Vec::new(),
             toasts: socle::ui::Toasts::default(),
             drag_out: None,
@@ -778,7 +833,7 @@ impl App {
             modale_test: false,
             exe: std::env::current_exe().ok(),
             want_exit: false,
-            quit_warned: false,
+            quit_warned: None,
             last_disk_check: Instant::now(),
             fich: None,
             annulable: None,
@@ -801,7 +856,7 @@ impl App {
     /// Copper (« Tout mettre à jour ») ne ferme pas l'appli tant qu'un texte est modifié et non
     /// enregistré, ou qu'une conversion tourne.
     pub fn occupe_copper(&mut self) {
-        let occupe = self.job.is_some() || self.lot.as_ref().is_some_and(|l| l.en_cours()) || self.tabs.iter().any(|t| t.dirty());
+        let occupe = self.travaille() || self.tabs.iter().any(|t| t.dirty());
         if occupe != self.occupe.is_some() {
             self.occupe = occupe.then(socle::copper::Occupe::nouveau);
         }
@@ -923,7 +978,7 @@ impl App {
     /// Captures : une conversion (ou un autre travail de fond) est en cours.
     #[cfg(feature = "capture")]
     pub fn travail_en_cours(&self) -> bool {
-        self.job.is_some()
+        self.busy()
     }
 
     /// État de l'onglet actif (mode test) : type + détails, ou ERREUR.
@@ -1082,7 +1137,29 @@ impl App {
 
     /// Un travail (conversion, coupe…) est en cours
     pub fn busy(&self) -> bool {
-        self.job.is_some()
+        !self.jobs.is_empty()
+    }
+
+    /// … ou la conversion d'un dossier
+    fn travaille(&self) -> bool {
+        self.busy() || self.lot.as_ref().is_some_and(|l| l.en_cours())
+    }
+
+    #[cfg(test)]
+    fn jobs_finis(&self) -> bool {
+        !self.busy()
+    }
+
+    /// L'appli se ferme : arrête les travaux et attend qu'ils effacent leurs fichiers incomplets.
+    pub fn arreter_travaux(&mut self) {
+        self.jobs.iter().for_each(|j| j.arret.store(true, Ordering::Relaxed));
+        if let Some(l) = &self.lot {
+            l.arreter();
+        }
+        let t0 = Instant::now();
+        while t0.elapsed() < std::time::Duration::from_secs(5) && (self.jobs.iter().any(|j| j.done.lock().is_ok_and(|d| d.is_none())) || self.lot.as_ref().is_some_and(|l| l.tourne())) {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
     }
 
     pub fn has_tabs(&self) -> bool {
@@ -1210,10 +1287,11 @@ impl App {
                 crate::trace("lecteur média : ouvert");
                 let (p, err) = match opened {
                     Ok(mut p) => {
+                        p.avant = self.s.volume_avant.unwrap_or(1.0);
                         p.set_volume(if crate::discret() { 0.0 } else { self.s.volume.unwrap_or(1.0) });
                         (Some(p), None)
                     }
-                    Err(e) => (None, Some(e.message().to_string())),
+                    Err(e) => (None, Some(convert::message(&e))),
                 };
                 // Forme d'onde lue en flux (mémoire indépendante de la durée), annulée à la fermeture
                 let peaks_cancel = socle::Cancel::new();
@@ -1249,7 +1327,7 @@ impl App {
                     thumbs: Vec::new(),
                     thumbs_rx: None,
                     thumbs_started: false,
-                    loop_sel: true,
+                    loop_sel: false,
                     frame: None,
                     vrect: None,
                     want: (0, 0),
@@ -1284,7 +1362,7 @@ impl App {
             modified: meta.and_then(|m| m.modified().ok()),
             view,
             sel: (None, None),
-            confirm_close: false,
+            confirm_close: None,
             nb: None,
         }
     }
@@ -1371,13 +1449,16 @@ impl App {
         if i >= self.tabs.len() {
             return;
         }
-        if self.tabs[i].dirty() && !self.tabs[i].confirm_close {
-            self.tabs[i].confirm_close = true;
+        if self.tabs[i].dirty() && !averti(self.tabs[i].confirm_close) {
+            self.tabs[i].confirm_close = Some(Instant::now());
             self.say(tr!("Non enregistré. Fermez encore pour abandonner."), true);
             return;
         }
         self.store_position(i);
         self.tabs.remove(i);
+        if i < self.active {
+            self.active -= 1; // l'onglet affiché reste affiché
+        }
         if self.active >= self.tabs.len() {
             self.active = self.tabs.len().saturating_sub(1);
         }
@@ -1435,11 +1516,12 @@ impl App {
 
     /// Fermeture de la fenêtre : refusée une fois s'il reste des modifications non enregistrées.
     pub fn quit_ok(&mut self) -> bool {
-        if self.quit_warned || !self.tabs.iter().any(|t| t.dirty()) {
+        let modifie = self.tabs.iter().any(|t| t.dirty());
+        if averti(self.quit_warned) || !(modifie || self.travaille()) {
             return true;
         }
-        self.quit_warned = true;
-        self.say(tr!("Non enregistré. Fermez encore pour abandonner."), true);
+        self.quit_warned = Some(Instant::now());
+        self.say(if modifie { tr!("Non enregistré. Fermez encore pour abandonner.") } else { tr!("Travail en cours. Fermez encore pour l'arrêter.") }, true);
         false
     }
 
@@ -1481,22 +1563,28 @@ impl App {
         self.suivi_markdown(ctx);
         self.modale_de_test();
         // Travail de conversion
-        if let Some(j) = &self.job {
-            let r = j.done.lock().ok().and_then(|mut d| d.take());
-            if let Some(r) = r {
-                let label = j.label.clone();
-                self.job = None;
-                match r {
-                    Ok(paths) => {
-                        let n = paths.len();
-                        self.last_out = paths;
-                        self.say(if n > 1 { tr!("{a} : {n} fichier créé|{a} : {n} fichiers créés", a = label, n = n) } else { tr!("{a} : terminé", a = label) }, false);
-                    }
-                    Err(e) => self.say(tr!("{a} : {b}", a = label, b = e), true),
-                }
-            } else {
-                ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        let mut finis = Vec::new();
+        self.jobs.retain(|j| match j.done.lock().ok().and_then(|mut d| d.take()) {
+            Some(r) => {
+                finis.push((j.label.clone(), j.apres, r));
+                false
             }
+            None => true,
+        });
+        if self.busy() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        }
+        for (label, apres, r) in finis {
+            self.travail_fini(label, apres, r);
+        }
+        // plus rien à enregistrer : la prochaine retouche redonnera l'avertissement
+        for t in &mut self.tabs {
+            if t.confirm_close.is_some() && !t.dirty() {
+                t.confirm_close = None;
+            }
+        }
+        if self.quit_warned.is_some() && !self.travaille() && !self.tabs.iter().any(|t| t.dirty()) {
+            self.quit_warned = None;
         }
         let mut new_frames = 0u64;
         let active = self.active;
@@ -1808,7 +1896,8 @@ impl App {
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::F1)) {
             self.help_open = !self.help_open;
         }
-        if self.palette.is_open() || self.help_open || self.renommer.is_some() {
+        // une fenêtre par-dessus le fichier garde aussi le clavier
+        if self.palette.is_open() || self.help_open || self.renommer.is_some() || self.reglages || self.infos.is_some() || self.lot.is_some() {
             return;
         }
         let typing = ctx.egui_wants_keyboard_input();
@@ -1850,6 +1939,13 @@ impl App {
             self.want_fullscreen = Some(!self.fullscreen);
         }
         if pressed(Key::Escape) {
+            // recherche d'un PDF posée sur la page : Échap la ferme d'abord
+            if (self.fullscreen || !self.panels)
+                && let Some(View::Pdf(v)) = self.tabs.get_mut(self.active).map(|t| &mut t.view)
+                && v.find_open {
+                    v.find_open = false;
+                    return;
+                }
             let cropping = matches!(self.tabs.get(self.active).map(|t| &t.view), Some(View::Image(v)) if v.crop);
             if self.fullscreen {
                 self.want_fullscreen = Some(false);
@@ -1980,11 +2076,11 @@ impl App {
                 }
                 if pressed(Key::ArrowUp) {
                     p.set_volume(p.volume + 0.1);
-                    self.s.volume = Some(p.volume);
+                    self.s.retenir_volume(p);
                 }
                 if pressed(Key::ArrowDown) {
                     p.set_volume(p.volume - 0.1);
-                    self.s.volume = Some(p.volume);
+                    self.s.retenir_volume(p);
                 }
                 if a("imgsuiv") {
                     p.step(true);
@@ -2097,10 +2193,12 @@ impl App {
         }
     }
 
-    /// Recherche dans un PDF : ouvre le volet sur son champ.
+    /// Recherche dans un PDF : ouvre le volet sur son champ. En plein écran et en vue épurée, le
+    /// champ se pose sur la page (voir `sobre::recherche_dessus`).
     pub(crate) fn chercher_pdf(&mut self) {
-        self.ouvrir_volet(sobre::Volet::Pages);
-        self.panels = true;
+        if !self.fullscreen && self.panels {
+            self.ouvrir_volet(sobre::Volet::Pages);
+        }
         if let Some(View::Pdf(v)) = self.tabs.get_mut(self.active).map(|t| &mut t.view) {
             (v.find_open, v.focus_find) = (true, true);
         }
@@ -2147,17 +2245,28 @@ impl App {
     }
 
     fn start_job(&mut self, label: String, f: impl FnOnce(&dyn Fn(f32)) -> Result<Vec<PathBuf>, String> + Send + 'static) {
+        self.lancer_travail(label, Apres::Sortie, f);
+    }
+
+    fn lancer_travail(&mut self, label: String, apres: Apres, f: impl FnOnce(&dyn Fn(f32)) -> Result<Vec<PathBuf>, String> + Send + 'static) {
         let progress = Arc::new(AtomicU32::new(0));
         let done = Arc::new(Mutex::new(None));
-        let (p2, d2, wake) = (progress.clone(), done.clone(), self.wake.clone());
+        let arret = Arc::new(AtomicBool::new(false));
+        let (p2, d2, a2, wake) = (progress.clone(), done.clone(), arret.clone(), self.wake.clone());
         std::thread::spawn(move || {
             crate::media::init_thread();
             let pr = |x: f32| {
+                if a2.load(Ordering::Relaxed) {
+                    convert::arreter();
+                }
                 p2.store(x.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
                 wake();
             };
             // Un panic (décodeur, encodeur…) devient une erreur affichée, pas un travail bloqué.
             let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&pr))).unwrap_or_else(|e| {
+                if e.is::<convert::Annule>() {
+                    return Err(tr!("arrêté").into());
+                }
                 let m = e.downcast_ref::<String>().cloned().or_else(|| e.downcast_ref::<&str>().map(|s| s.to_string())).unwrap_or_default();
                 Err(tr!("erreur interne {m}", m = m).trim().to_string())
             });
@@ -2166,14 +2275,59 @@ impl App {
             }
             wake();
         });
-        self.job = Some(Job { label, progress, done });
+        self.jobs.push(Job { label, progress, done, arret, apres });
+    }
+
+    fn travail_fini(&mut self, label: String, apres: Apres, r: Result<Vec<PathBuf>, String>) {
+        let (id, rev) = match apres {
+            Apres::Sortie => {
+                match r {
+                    Ok(paths) => {
+                        let n = paths.len();
+                        self.last_out = paths;
+                        self.say(if n > 1 { tr!("{a} : {n} fichier créé|{a} : {n} fichiers créés", a = label, n = n) } else { tr!("{a} : terminé", a = label) }, false);
+                    }
+                    Err(e) => self.say(tr!("{a} : {b}", a = label, b = e), true),
+                }
+                return;
+            }
+            Apres::Copie(id, rev) | Apres::Original(id, rev, _) => (id, rev),
+        };
+        let paths = match r {
+            Ok(p) => p,
+            Err(e) => {
+                self.say(tr!("Échec de l'enregistrement : {e}", e = e), true);
+                return;
+            }
+        };
+        if let Some(View::Image(v)) = self.tabs.iter_mut().find(|t| t.id == id).map(|t| &mut t.view) {
+            v.rev_sauve = rev;
+            if let Apres::Original(_, _, n) = apres {
+                // le fichier contient ces retouches : elles ne s'annulent plus
+                v.history.drain(..n.min(v.history.len()));
+                let garde = v.undo.len().saturating_sub(v.history.len());
+                v.undo.drain(..garde);
+                v.orig = v.img.dimensions();
+            }
+        }
+        let f = paths.first().and_then(|p| p.file_name()).unwrap_or_default().to_string_lossy().into_owned();
+        if matches!(apres, Apres::Copie(..)) {
+            self.last_out = paths;
+        }
+        self.say(tr!("Enregistré : {f}", f = f), false);
+    }
+
+    /// L'image de cet onglet est en cours d'enregistrement.
+    fn s_enregistre(&self, id: u64) -> bool {
+        self.jobs.iter().any(|j| matches!(j.apres, Apres::Copie(i, _) | Apres::Original(i, ..) if i == id))
     }
 
     fn source_of(&self, i: usize) -> Source {
         let t = &self.tabs[i];
         let (image, text) = match &t.view {
             View::Image(v) if !v.history.is_empty() => (Some(v.img.clone()), None),
-            View::Text(v) => (None, Some(v.text.clone())),
+            // texte trop gros pour l'éditeur : le fichier entier est relu
+            View::Text(v) if !v.truncated => (None, Some(v.text.clone())),
             _ => (None, None),
         };
         let (at, duration) = match &t.view {
@@ -2195,7 +2349,7 @@ impl App {
                 for (i, s) in sources.iter().enumerate() {
                     let img = match &s.image {
                         Some(i) => i.clone(),
-                        None => crate::wic::open_any(&s.path)?,
+                        None => Arc::new(crate::wic::open_any(&s.path)?),
                     };
                     pages.push(crate::pdfgen::page_of(&img, opts.pdf_scan));
                     pr((i + 1) as f32 / (n + 1) as f32);
@@ -2203,9 +2357,7 @@ impl App {
                 let first = &sources[0].path;
                 let dir = first.parent().unwrap_or(Path::new(".")).to_path_buf();
                 let stem = first.file_stem().unwrap_or_default().to_string_lossy().to_string();
-                let out = kind::free_path(&dir, &tr!("{s} (+{n} page)|{s} (+{n} pages)", s = stem, n = n - 1), "pdf");
-                crate::pdfgen::images_to_pdf(&pages, &out, 85)?;
-                Ok(vec![out])
+                convert::produire(&dir, &tr!("{s} (+{n} page)|{s} (+{n} pages)", s = stem, n = n - 1), "pdf", |p| crate::pdfgen::images_to_pdf(&pages, p, 85)).map(|p| vec![p])
             });
             return;
         }
@@ -2233,14 +2385,13 @@ impl App {
         // Affichage direct : l'image est redécodée depuis le fichier, en pleine définition, dans un
         // travail de fond (environ 100 ms : l'interface ne se fige pas).
         if pl.hw_render {
-            let out = kind::free_path(&dir, &format!("{stem} {}", hms(at).replace(':', "m")), "png");
             self.start_job(tr!("Capture").into(), move |_| {
                 let img = crate::media::video_frames(&path.to_string_lossy(), at, at + 0.25, 8.0, 0, &|_| {})
-                    .map_err(|e| e.message().to_string())?
+                    .map_err(|e| convert::message(&e))?
                     .into_iter()
                     .next()
                     .ok_or(tr!("aucune image à cet instant"))?;
-                img.save(&out).map_err(|e| e.to_string())?;
+                let out = convert::produire(&dir, &format!("{stem} {}", hms(at).replace(':', "m")), "png", |p| img.save(p).map_err(|e| e.to_string()))?;
                 arboard_copy(img.as_raw(), img.width(), img.height());
                 Ok(vec![out])
             });
@@ -2319,7 +2470,7 @@ impl App {
                 m.pistes = p.pistes(titres);
                 self.say(tr!("Piste audio : {p}", p = x.nom), false);
             }
-            Err(e) => self.say(tr!("Piste illisible : {e}", e = e.message()), true),
+            Err(e) => self.say(tr!("Piste illisible : {e}", e = convert::message(&e)), true),
         }
     }
 
@@ -2356,161 +2507,154 @@ impl App {
         let label = if kind == Kind::Video { if precise { tr!("Coupe précise") } else { tr!("Coupe rapide") } } else { tr!("Extrait") };
         self.start_job(label.into(), move |pr| {
             let s = src.to_string_lossy().to_string();
-            if kind == Kind::Video {
-                let out = kind::free_path(&dir, &format!("{stem} ({})", tr!("extrait")), "mp4");
-                let os = out.to_string_lossy().to_string();
-                let fast = if precise { Err(windows::core::Error::from(windows::Win32::Foundation::E_FAIL)) } else { crate::montage::remux(&s, &os, a, b, pr) };
-                if fast.is_err() {
-                    // Débit d'origine (borné) pour garder la qualité.
-                    let kbps = if dur > 0.0 { ((size as f64 * 8.0 / dur / 1000.0) as u32).clamp(3000, 25000) } else { 8000 };
-                    crate::montage::transcode(&s, &os, a, b, 0, kbps, pr).map_err(|e| e.message().to_string())?;
+            let format = match kind {
+                Kind::Video => "mp4",
+                _ if ext == "mp3" => "mp3",
+                _ => "wav",
+            };
+            convert::produire(&dir, &format!("{stem} ({})", tr!("extrait")), format, |out| {
+                let os = out.to_string_lossy();
+                match format {
+                    "mp4" => {
+                        if precise || crate::montage::remux(&s, &os, a, b, pr).is_err() {
+                            // Débit d'origine (borné) pour garder la qualité.
+                            let kbps = if dur > 0.0 { ((size as f64 * 8.0 / dur / 1000.0) as u32).clamp(3000, 25000) } else { 8000 };
+                            crate::montage::transcode(&s, &os, a, b, 0, kbps, pr).map_err(|e| convert::message(&e))?;
+                        }
+                        Ok(())
+                    }
+                    "mp3" => crate::media::cut_mp3(&s, &os, a, b).map(|_| ()),
+                    _ => crate::media::write_wav(&crate::media::decode_pcm(&s, Some((a, b)), pr).map_err(|e| convert::message(&e))?, &os),
                 }
-                Ok(vec![out])
-            } else if ext == "mp3" {
-                let out = kind::free_path(&dir, &format!("{stem} ({})", tr!("extrait")), "mp3");
-                crate::media::cut_mp3(&s, &out.to_string_lossy(), a, b)?;
-                Ok(vec![out])
-            } else {
-                let pcm = crate::media::decode_pcm(&s, Some((a, b)), pr).map_err(|e| e.message().to_string())?;
-                let out = kind::free_path(&dir, &format!("{stem} ({})", tr!("extrait")), "wav");
-                crate::media::write_wav(&pcm, &out.to_string_lossy())?;
-                Ok(vec![out])
-            }
+            })
+            .map(|p| vec![p])
         });
     }
 
+    /// Retoucher ou annuler attend la fin de l'enregistrement en cours de cette image.
+    fn retouchable(&mut self) -> bool {
+        let Some(id) = self.tabs.get(self.active).map(|t| t.id) else { return false };
+        let libre = !self.s_enregistre(id);
+        if !libre {
+            self.toasts.info(tr!("Enregistrement…"));
+        }
+        libre
+    }
+
     fn undo_image(&mut self) {
+        if !self.retouchable() {
+            return;
+        }
         if let Some(View::Image(v)) = self.tabs.get_mut(self.active).map(|t| &mut t.view)
-            && let Some((img, _)) = v.undo.pop() {
-                v.img = img;
+            && let Some((img, anim)) = v.undo.pop() {
+                v.remplacer(img, anim);
                 v.history.pop();
-                v.dirty = true;
             }
     }
 
     fn edit_image(&mut self, what: &str) {
+        if !self.retouchable() {
+            return;
+        }
         let Some(View::Image(v)) = self.tabs.get_mut(self.active).map(|t| &mut t.view) else { return };
         if !v.full {
             self.toasts.info(tr!("Chargement…"));
             return;
         }
-        v.disp = None;
-        use image::imageops as op;
-        let new = match what {
-            "Pivoter à gauche" => op::rotate270(&v.img),
-            "Pivoter à droite" => op::rotate90(&v.img),
-            "Miroir horizontal" => op::flip_horizontal(&v.img),
-            "Miroir vertical" => op::flip_vertical(&v.img),
-            "Réduire 50 %" => op::resize(&v.img, (v.img.width() / 2).max(1), (v.img.height() / 2).max(1), op::FilterType::Lanczos3),
-            "Limiter à 1920 px" => {
-                let (w, h) = v.img.dimensions();
-                let s = 1920.0 / w.max(h) as f32;
-                if s >= 1.0 {
-                    return;
-                }
-                op::resize(&v.img, (w as f32 * s) as u32, (h as f32 * s) as u32, op::FilterType::Lanczos3)
-            }
-            "Rogner" => {
-                let Some((a, b)) = v.crop_rect else { return };
-                let r = Rect::from_two_pos(a, b);
-                let (x, y) = (r.min.x.max(0.0) as u32, r.min.y.max(0.0) as u32);
-                let w = (r.width() as u32).min(v.img.width().saturating_sub(x));
-                let h = (r.height() as u32).min(v.img.height().saturating_sub(y));
-                if w < 2 || h < 2 {
-                    return;
-                }
-                v.crop = false;
-                v.crop_rect = None;
-                op::crop_imm(&v.img, x, y, w, h).to_image()
-            }
-            _ => return,
-        };
-        let old = std::mem::replace(&mut v.img, new);
-        v.undo.push((old, what.to_string()));
+        let cadre = v.crop_rect.map(|(a, b)| {
+            let r = Rect::from_two_pos(a, b);
+            [r.min.x.max(0.0) as u32, r.min.y.max(0.0) as u32, r.width() as u32, r.height() as u32]
+        });
+        let r = Retouche { nom: what.to_string(), cadre: cadre.filter(|_| what == "Rogner") };
+        let Some(img) = r.appliquer(&v.img) else { return };
+        let anim = Arc::new(if v.anim.len() > 1 { r.animer(&v.anim) } else { Vec::new() });
+        (v.crop, v.crop_rect) = (false, None);
+        v.undo.push((v.img.clone(), v.anim.clone()));
         // au plus 8 étapes et ~512 Mo d'images gardées pour Annuler (une photo 24 Mpx = 96 Mo)
-        while v.undo.len() > 8 || (v.undo.len() > 1 && v.undo.iter().map(|(i, _)| i.as_raw().len()).sum::<usize>() > 512 << 20) {
+        let poids = |u: &(Arc<image::RgbaImage>, Arc<Anim>)| u.0.as_raw().len() + u.1.iter().map(|a| a.0.pixels.len() * 4).sum::<usize>();
+        while v.undo.len() > 8 || (v.undo.len() > 1 && v.undo.iter().map(poids).sum::<usize>() > 512 << 20) {
             v.undo.remove(0);
         }
-        v.history.push(what.to_string());
-        v.dirty = true;
+        v.remplacer(Arc::new(img), anim);
+        v.history.push(r);
         v.zoom = None;
+    }
+
+    /// Enregistre l'image retouchée, dans un fil : à côté, ou à la place de l'original (copié avant
+    /// dans les sauvegardes).
+    fn enregistrer_image(&mut self, replace: bool) {
+        if !self.retouchable() {
+            return;
+        }
+        let Some(t) = self.tabs.get(self.active) else { return };
+        let View::Image(v) = &t.view else { return };
+        if v.history.is_empty() {
+            return;
+        }
+        let (path, ext) = (t.path.clone(), kind::ext(&t.path));
+        let ecrit = convert::format_ecrit(&ext);
+        if replace && ecrit.is_none() {
+            self.toasts.error(tr!("Viewer n'écrit pas de {e} : enregistrez une copie (PNG).", e = ext.to_uppercase()));
+            return;
+        }
+        // format que Viewer lit sans l'écrire (TGA, HEIC, RAW…) : la copie est un PNG
+        let (tg, ext) = ecrit.map_or((Target::Png, "png".to_string()), |t| (t, ext));
+        let (img, retouches, anime, opts) = (v.img.clone(), v.history.clone(), v.anim.len() > 1, self.opts.clone());
+        let apres = if replace { Apres::Original(t.id, v.rev, v.history.len()) } else { Apres::Copie(t.id, v.rev) };
+        self.lancer_travail(tr!("Enregistrement").into(), apres, move |pr| {
+            let ecrire = |p: &Path| {
+                if tg == Target::Gif && anime {
+                    return crate::retouche::gif(&path, &retouches, p, pr);
+                }
+                convert::save_raster(&img, p, tg, &opts)?;
+                // date, appareil et couleurs gardés ; une copie part souvent ailleurs, sans la position
+                crate::meta::infos(&path, replace).poser(p, img.dimensions())
+            };
+            if replace {
+                backup_original(&path).map_err(|e| tr!("Sauvegarde impossible, l'original n'est pas remplacé : {e}", e = e))?;
+                convert::remplacer(&path, ecrire)?;
+                return Ok(vec![path]);
+            }
+            let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+            convert::produire(path.parent().unwrap_or(Path::new(".")), &format!("{stem} ({})", tr!("modifié")), &ext, ecrire).map(|p| vec![p])
+        });
     }
 
     fn save_current(&mut self, replace: bool) {
         let Some(t) = self.tabs.get_mut(self.active) else { return };
-        let path = t.path.clone();
-        let dir = path.parent().unwrap_or(Path::new(".")).to_path_buf();
-        let stem = path.file_stem().unwrap_or_default().to_string_lossy().to_string();
-        let ext = kind::ext(&path);
-        let target = if replace { path.clone() } else { kind::free_path(&dir, &format!("{stem} ({})", tr!("modifié")), &ext) };
-        // Rien à enregistrer (texte inchangé ou tronqué, image non modifiée) : pas de sauvegarde inutile
-        let changed = match &t.view {
-            View::Text(v) => !v.truncated && v.text != v.saved,
-            View::Image(v) => !v.history.is_empty(),
-            _ => false,
-        };
-        if !changed {
-            return;
-        }
-        // Le fichier a changé sur le disque depuis l'ouverture : on n'écrase pas (la copie reste possible)
-        if let (true, View::Text(v)) = (replace, &mut t.view)
-            && (v.ed.disk_changed || crate::textdoc::stamp(&path) != v.stamp) {
-                v.ed.disk_changed = true;
-                self.toasts.error(tr!("Fichier modifié ailleurs : rechargez-le ou faites une copie (Ctrl+Maj+S)."));
-                return;
-            }
-        if replace {
-            // L'original est copié dans Documents\Viewer\Sauvegardes avant d'être
-            // remplacé ; si la copie échoue, on ne remplace rien.
-            if let Err(e) = backup_original(&path) {
-                self.toasts.error(tr!("Sauvegarde impossible, l'original n'est pas remplacé : {e}", e = e));
-                return;
-            }
-        }
-        let res: Result<(), String> = match &mut t.view {
-            View::Text(v) => {
-                if v.truncated || v.text == v.saved {
-                    return;
-                }
-                // encodage, BOM et fins de ligne d'origine ; écriture atomique (fichier temporaire puis renommage)
-                let r = crate::textdoc::encode(&v.text, v.enc, v.eol).and_then(|o| socle::paths::write_atomic(&target, &o));
-                if r.is_ok() && replace {
-                    v.saved = v.text.clone();
-                    v.stamp = crate::textdoc::stamp(&target);
-                    v.ed.disk_changed = false;
-                    self.quit_warned = false;
-                }
-                r
-            }
-            View::Image(v) => {
-                if v.history.is_empty() {
-                    return;
-                }
-                let tg = match ext.as_str() {
-                    "jpg" | "jpeg" => Target::Jpg,
-                    "webp" => Target::Webp,
-                    "bmp" => Target::Bmp,
-                    "tif" | "tiff" => Target::Tiff,
-                    "ico" => Target::Ico,
-                    "gif" => Target::Gif,
-                    _ => Target::Png,
-                };
-                let tmp = target.with_extension(format!("{ext}.lecteur-tmp"));
-                let r = convert::save_raster(&v.img, &tmp, tg, &self.opts).and_then(|_| std::fs::rename(&tmp, &target).map_err(|e| e.to_string()));
-                if r.is_err() {
-                    let _ = std::fs::remove_file(&tmp);
-                }
-                if r.is_ok() && replace {
-                    v.history.clear();
-                    v.undo.clear();
-                    v.orig = v.img.dimensions();
-                }
-                r
-            }
+        let v = match &mut t.view {
+            View::Text(v) => v,
+            View::Image(_) => return self.enregistrer_image(replace),
             _ => return,
         };
-        t.confirm_close = false;
-        match res {
+        // Rien à enregistrer (texte inchangé ou tronqué) : pas de sauvegarde inutile
+        if v.truncated || v.text == v.saved {
+            return;
+        }
+        let path = t.path.clone();
+        // Le fichier a changé sur le disque depuis l'ouverture : on n'écrase pas (la copie reste possible)
+        if replace && (v.ed.disk_changed || crate::textdoc::stamp(&path) != v.stamp) {
+            v.ed.disk_changed = true;
+            self.toasts.error(tr!("Fichier modifié ailleurs : rechargez-le ou faites une copie (Ctrl+Maj+S)."));
+            return;
+        }
+        // L'original est copié dans Documents\Viewer\Sauvegardes avant d'être remplacé ; si la copie
+        // échoue, on ne remplace rien.
+        if replace && let Err(e) = backup_original(&path) {
+            self.toasts.error(tr!("Sauvegarde impossible, l'original n'est pas remplacé : {e}", e = e));
+            return;
+        }
+        let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+        let target = if replace { path.clone() } else { kind::free_path(path.parent().unwrap_or(Path::new(".")), &format!("{stem} ({})", tr!("modifié")), &kind::ext(&path)) };
+        // encodage, BOM et fins de ligne d'origine ; écriture atomique (fichier temporaire puis renommage)
+        let r = crate::textdoc::encode(&v.text, v.enc, v.eol).and_then(|o| socle::paths::write_atomic(&target, &o));
+        if r.is_ok() && replace {
+            v.saved = v.text.clone();
+            v.stamp = crate::textdoc::stamp(&target);
+            v.ed.disk_changed = false;
+        }
+        t.confirm_close = None;
+        match r {
             Ok(_) => {
                 if !replace {
                     self.last_out = vec![target.clone()];
@@ -2563,17 +2707,24 @@ pub fn backup_dir() -> PathBuf {
 
 /// Copie `path` dans le dossier des sauvegardes (horodatée) et purge celles de plus de 30 jours.
 pub fn backup_original(path: &Path) -> Result<(), String> {
-    let dir = backup_dir();
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let name = format!("{}-{}", now_secs(), path.file_name().unwrap_or_default().to_string_lossy());
-    std::fs::copy(path, dir.join(name)).map_err(|e| e.to_string())?;
-    let limit = std::time::Duration::from_secs(30 * 24 * 3600);
-    if let Ok(rd) = std::fs::read_dir(&dir) {
-        for e in rd.flatten() {
-            let old = e.metadata().ok().and_then(|m| m.modified().ok()).and_then(|t| t.elapsed().ok()).is_some_and(|age| age > limit);
-            if old {
-                let _ = std::fs::remove_file(e.path());
-            }
+    sauvegarder_dans(&backup_dir(), path)
+}
+
+/// L'âge d'une sauvegarde est celui de son nom (« 1795301576-photo.jpg ») : la date du fichier est
+/// celle de l'original, parfois vieux de plusieurs années. Un fichier sans ce préfixe n'est pas une
+/// sauvegarde de Viewer, il n'est jamais supprimé.
+fn sauvegarder_dans(dir: &Path, path: &Path) -> Result<(), String> {
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    let (maintenant, nom) = (now_secs(), path.file_name().unwrap_or_default().to_string_lossy());
+    let copie = (0..).map(|i| dir.join(if i == 0 { format!("{maintenant}-{nom}") } else { format!("{maintenant}-{i}-{nom}") })).find(|p| !p.exists()).unwrap_or_default();
+    std::fs::copy(path, &copie).map_err(|e| e.to_string())?;
+    // datée d'aujourd'hui : une ancienne version encore ouverte purge d'après cette date
+    let _ = std::fs::File::options().write(true).open(&copie).and_then(|f| f.set_modified(std::time::SystemTime::now()));
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let n = e.file_name().to_string_lossy().into_owned();
+        let pris = n.split_once('-').and_then(|(s, _)| (s.len() >= 10).then(|| s.parse::<u64>().ok())?);
+        if pris.is_some_and(|s| maintenant.saturating_sub(s) > 30 * 24 * 3600) {
+            let _ = std::fs::remove_file(e.path());
         }
     }
     Ok(())
@@ -2583,7 +2734,7 @@ pub fn backup_original(path: &Path) -> Result<(), String> {
 // Dessin des vues (fonctions libres pour simplifier les emprunts)
 
 /// Images d'un GIF animé (limité à ~200 Mo décodés pour rester léger).
-fn load_gif(p: &Path) -> Vec<(ColorImage, f32)> {
+fn load_gif(p: &Path) -> Anim {
     use image::AnimationDecoder;
     let Some(dec) = std::fs::File::open(p).ok().and_then(|f| image::codecs::gif::GifDecoder::new(std::io::BufReader::new(f)).ok()) else {
         return Vec::new();
@@ -2616,9 +2767,9 @@ fn arboard_copy(rgba: &[u8], w: u32, h: u32) -> bool {
 impl App {
     fn wait_job(&mut self) -> Result<Vec<PathBuf>, String> {
         for _ in 0..1200 {
-            let Some(j) = &self.job else { return Err("aucun travail".into()) };
+            let Some(j) = self.jobs.last() else { return Err("aucun travail".into()) };
             if let Some(r) = j.done.lock().ok().and_then(|mut d| d.take()) {
-                self.job = None;
+                self.jobs.pop();
                 return r;
             }
             std::thread::sleep(std::time::Duration::from_millis(50));
@@ -2641,6 +2792,7 @@ impl App {
         }
         a.edit_image("Pivoter à droite");
         a.save_current(false);
+        let _ = a.wait_job();
         let dims = image::image_dimensions(dir.join("i (modifié).png")).ok();
         res.push(("Image pivotée + copie".to_string(), dims == Some((1136, 640)), format!("{dims:?}")));
         // 2. Texte : modifier + copie

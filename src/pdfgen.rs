@@ -4,13 +4,15 @@
 //!    encodage WinAnsi pour les accents) — mise en page simple mais propre.
 
 use crate::docx::Block;
+use crate::pdfpolice::{Secours, Style};
 use std::path::Path;
 
 /// DOCX → PDF via Word. Renvoie Err si Word n'est pas là, a échoué ou a dépassé 60 s.
 /// Les chemins passent par des variables d'environnement : aucun nom de fichier n'entre dans le
 /// texte du script (PowerShell accepte aussi ’ ‘ ‚ ‛ comme guillemets, l'échappement ne suffit pas).
 /// Mot de passe factice : un document protégé échoue au lieu d'ouvrir une boîte invisible.
-pub fn word_export(src: &Path, out: &Path) -> Result<(), String> {
+/// `progress` est appelé pendant l'attente : une demande d'arrêt déroule la pile et ferme Word.
+pub fn word_export(src: &Path, out: &Path, progress: &dyn Fn(f32)) -> Result<(), String> {
     use std::io::BufRead;
     const SCRIPT: &str = "$ErrorActionPreference='Stop'; $avant=@(Get-Process WINWORD -ErrorAction SilentlyContinue | % Id); \
         $w=New-Object -ComObject Word.Application; \
@@ -38,25 +40,36 @@ pub fn word_export(src: &Path, out: &Path) -> Result<(), String> {
             }
         });
     }
-    let t0 = std::time::Instant::now();
-    let ok = loop {
-        match child.try_wait() {
-            Ok(Some(st)) => break st.success(),
-            Ok(None) if t0.elapsed() < std::time::Duration::from_secs(60) => std::thread::sleep(std::time::Duration::from_millis(100)),
-            _ => {
-                let _ = child.kill();
-                let pid = word_pid.load(std::sync::atomic::Ordering::Relaxed);
-                if pid != 0 {
-                    unsafe {
-                        use windows::Win32::System::Threading::{OpenProcess, PROCESS_TERMINATE, TerminateProcess};
-                        if let Ok(h) = OpenProcess(PROCESS_TERMINATE, false, pid) {
-                            let _ = TerminateProcess(h, 1);
-                            let _ = windows::Win32::Foundation::CloseHandle(h);
-                        }
+    /// Arrête PowerShell et le Word qu'il a lancé, s'ils n'ont pas fini d'eux-mêmes.
+    struct Lance(std::process::Child, std::sync::Arc<std::sync::atomic::AtomicU32>);
+    impl Drop for Lance {
+        fn drop(&mut self) {
+            if matches!(self.0.try_wait(), Ok(Some(_))) {
+                return;
+            }
+            let _ = self.0.kill();
+            let pid = self.1.load(std::sync::atomic::Ordering::Relaxed);
+            if pid != 0 {
+                unsafe {
+                    use windows::Win32::System::Threading::{OpenProcess, PROCESS_TERMINATE, TerminateProcess};
+                    if let Ok(h) = OpenProcess(PROCESS_TERMINATE, false, pid) {
+                        let _ = TerminateProcess(h, 1);
+                        let _ = windows::Win32::Foundation::CloseHandle(h);
                     }
                 }
-                break false;
             }
+        }
+    }
+    let mut lance = Lance(child, word_pid);
+    let t0 = std::time::Instant::now();
+    let ok = loop {
+        match lance.0.try_wait() {
+            Ok(Some(st)) => break st.success(),
+            Ok(None) if t0.elapsed() < std::time::Duration::from_secs(60) => {
+                progress(0.1);
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            _ => break false,
         }
     };
     if ok && out.exists() { Ok(()) } else { Err("Word indisponible".into()) }
@@ -92,7 +105,8 @@ fn base_char(c: char) -> char {
     }
 }
 
-fn width(c: char, f: Font, size: f32) -> f32 {
+/// Largeur d'un caractère des polices de base (WinAnsi).
+fn largeur_base(c: char, f: Font, size: f32) -> f32 {
     if f == Font::Mono {
         return 0.6 * size;
     }
@@ -101,38 +115,46 @@ fn width(c: char, f: Font, size: f32) -> f32 {
         HELV[(b - 32) as usize] as f32
     } else {
         match c {
-            'œ' | 'Œ' => 944.0,
-            '—' => 1000.0,
+            'œ' => 944.0,
+            'Œ' | '—' | '…' | '™' | '‰' => 1000.0,
+            '‘' | '’' | '‚' => 222.0,
+            '“' | '”' | '„' | '‹' | '›' => 333.0,
+            '•' => 350.0,
             _ => 556.0,
         }
     };
     w * size / 1000.0 * if f == Font::Bold { 1.06 } else { 1.0 }
 }
 
-/// Caractère → octet WinAnsi (cp1252). Inconnu → '?'.
-fn winansi(c: char) -> u8 {
+/// Caractère → octet WinAnsi (cp1252) ; `None` : absent des polices de base.
+fn winansi(c: char) -> Option<u8> {
     let u = c as u32;
     if (32..127).contains(&u) || (0xA0..=0xFF).contains(&u) {
-        return u as u8;
+        return Some(u as u8);
     }
+    // 0x80 à 0x9F, dans l'ordre (\0 : place vide)
+    const HAUT: &str = "€\0‚ƒ„…†‡ˆ‰Š‹Œ\0Ž\0\0‘’“”•–—˜™š›œ\0žŸ";
     match c {
-        '€' => 0x80,
-        '‚' => 0x82,
-        '„' => 0x84,
-        '…' => 0x85,
-        '‘' => 0x91,
-        '’' => 0x92,
-        '“' => 0x93,
-        '”' => 0x94,
-        '•' => 0x95,
-        '–' => 0x96,
-        '—' => 0x97,
-        'œ' => 0x9C,
-        'Œ' => 0x8C,
-        '\u{202F}' | '\u{2009}' => 0xA0,
-        '\t' => b' ',
-        _ => b'?',
+        '\u{202F}' | '\u{2009}' => Some(0xA0),
+        '\t' => Some(b' '),
+        '\0'..=' ' => Some(b' '),
+        _ => HAUT.chars().position(|x| x == c).map(|i| 0x80 + i as u8),
     }
+}
+
+/// Écritures sans espaces entre les mots : la ligne peut se couper après chaque caractère.
+fn sans_espaces(c: char) -> bool {
+    matches!(c as u32, 0x2E80..=0x9FFF | 0xAC00..=0xD7AF | 0xF900..=0xFAFF | 0xFF00..=0xFFEF | 0x20000..=0x3FFFF)
+}
+
+/// Ce mot a-t-il un caractère absent des polices de base ?
+fn hors_base(mot: &str) -> bool {
+    mot.chars().any(|c| winansi(c).is_none())
+}
+
+/// Ferme un morceau de texte : police de base « (…) », police de secours « [<…>] ».
+fn fin_morceau(secours: Option<usize>) -> &'static [u8] {
+    if secours.is_some() { b">] TJ" } else { b") Tj" }
 }
 
 struct Writer {
@@ -141,6 +163,8 @@ struct Writer {
     y: f32,
     /// Images (largeur, hauteur, RGB compressé zlib)
     images: Vec<(u32, u32, Vec<u8>)>,
+    /// Polices de Windows pour les caractères absents des polices de base
+    secours: Secours,
 }
 
 const PW: f32 = 595.0;
@@ -149,7 +173,7 @@ const M: f32 = 62.0;
 
 impl Writer {
     fn new() -> Self {
-        Writer { pages: Vec::new(), cur: Vec::new(), y: PH - M, images: Vec::new() }
+        Writer { pages: Vec::new(), cur: Vec::new(), y: PH - M, images: Vec::new(), secours: Secours::default() }
     }
     /// Image pleine largeur de texte (au plus), sur une nouvelle page si besoin.
     fn image(&mut self, bytes: &[u8]) {
@@ -184,24 +208,67 @@ impl Writer {
             self.y = PH - M;
         }
     }
+    /// Dessin d'un caractère dans une police de Windows ; `None` : polices de base (ou « ? »).
+    /// `mot` : le mot a un caractère absent des polices de base, il est écrit entier dans l'autre.
+    fn secours(&mut self, c: char, f: Font, mot: bool) -> Option<(usize, u16, f32)> {
+        if !mot && winansi(c).is_some() {
+            return None;
+        }
+        self.secours.dessin(c, match f {
+            Font::Regular => Style::Normal,
+            Font::Bold => Style::Gras,
+            Font::Mono => Style::Fixe,
+        })
+    }
+    fn width(&mut self, c: char, f: Font, size: f32, mot: bool) -> f32 {
+        match self.secours(c, f, mot) {
+            // chasse fixe : une colonne ; un caractère plus large (chinois…) garde sa largeur
+            Some((_, _, w)) if f == Font::Mono && w > 0.0 => w.max(600.0) * size / 1000.0,
+            Some((_, _, w)) => w * size / 1000.0,
+            None => largeur_base(c, f, size),
+        }
+    }
+    fn largeur(&mut self, s: &str, f: Font, size: f32) -> f32 {
+        s.split_inclusive(' ').map(|m| m.chars().map(|c| self.width(c, f, size, hors_base(m))).sum::<f32>()).sum()
+    }
     fn text(&mut self, x: f32, s: &str, f: Font, size: f32) {
-        let fname = match f {
+        let base = match f {
             Font::Regular => "F1",
             Font::Bold => "F2",
             Font::Mono => "F3",
         };
-        let mut bytes = Vec::new();
-        for c in s.chars() {
-            match winansi(c) {
-                b'(' => bytes.extend_from_slice(b"\\("),
-                b')' => bytes.extend_from_slice(b"\\)"),
-                b'\\' => bytes.extend_from_slice(b"\\\\"),
-                b => bytes.push(b),
+        // un seul bloc de texte, les morceaux à la suite : la recherche et la copie restent justes
+        let mut o = format!("BT {x:.1} {:.1} Td", self.y).into_bytes();
+        let mut police = None; // (police de secours) du morceau ouvert
+        for (c, mot) in s.split_inclusive(' ').flat_map(|m| m.chars().map(move |c| (c, hors_base(m)))) {
+            let d = self.secours(c, f, mot);
+            let k = d.map(|d| d.0);
+            if police != Some(k) {
+                if let Some(avant) = police {
+                    o.extend_from_slice(fin_morceau(avant));
+                }
+                let nom = k.map_or(base.to_string(), |k| format!("S{k}"));
+                o.extend_from_slice(format!(" /{nom} {size} Tf {}", if k.is_some() { "[<" } else { "(" }).as_bytes());
+                police = Some(k);
+            }
+            match (d, winansi(c).unwrap_or(b'?')) {
+                (Some((_, g, w)), _) => {
+                    o.extend_from_slice(format!("{g:04X}").as_bytes());
+                    // chasse fixe : complète la colonne
+                    let manque = self.width(c, f, 1000.0, mot) - w;
+                    if manque.abs() > 0.5 {
+                        o.extend_from_slice(format!("> {:.0} <", -manque).as_bytes());
+                    }
+                }
+                (_, b @ (b'(' | b')' | b'\\')) => o.extend_from_slice(&[b'\\', b]),
+                (_, b) => o.push(b),
             }
         }
-        self.cur.extend_from_slice(format!("BT /{fname} {size} Tf {x:.1} {:.1} Td (", self.y).as_bytes());
-        self.cur.extend_from_slice(&bytes);
-        self.cur.extend_from_slice(b") Tj ET\n");
+        if let Some(k) = police {
+            o.extend_from_slice(fin_morceau(k));
+            o.extend_from_slice(b" ET\n");
+            self.cur.append(&mut o);
+        }
     }
     fn line(&mut self, x0: f32, x1: f32, y: f32) {
         self.cur.extend_from_slice(format!("0.75 G 0.5 w {x0:.1} {y:.1} m {x1:.1} {y:.1} l S 0 G\n").as_bytes());
@@ -216,15 +283,26 @@ impl Writer {
                 if i > 0 {
                     words.push((" ".into(), *f));
                 }
-                if !part.is_empty() {
-                    words.push((part.to_string(), *f));
+                // un mot plus large que la ligne, ou du chinois, se coupe où il faut
+                let (mut mot, mut l) = (String::new(), 0.0);
+                for c in part.chars() {
+                    let w = self.width(c, *f, size, false);
+                    if !mot.is_empty() && (l + w > maxw || sans_espaces(c) || mot.ends_with(sans_espaces)) {
+                        words.push((std::mem::take(&mut mot), *f));
+                        l = 0.0;
+                    }
+                    mot.push(c);
+                    l += w;
+                }
+                if !mot.is_empty() {
+                    words.push((mot, *f));
                 }
             }
         }
         let mut lines: Vec<Vec<(String, Font)>> = vec![vec![]];
         let mut w = 0.0;
         for (word, f) in words {
-            let ww: f32 = word.chars().map(|c| width(c, f, size)).sum();
+            let ww = self.largeur(&word, f, size);
             if word == " " && w == 0.0 {
                 continue;
             }
@@ -248,7 +326,7 @@ impl Writer {
             for (t, f) in l {
                 if f != sf && !seg.is_empty() {
                     self.text(x, &seg, sf, size);
-                    x += seg.chars().map(|c| width(c, sf, size)).sum::<f32>();
+                    x += self.largeur(&seg, sf, size);
                     seg.clear();
                 }
                 sf = f;
@@ -277,6 +355,8 @@ impl Writer {
         let img_base = 6 + n * 2;
         let xobj: String = (0..self.images.len()).map(|k| format!("/Im{k} {} 0 R ", img_base + k)).collect();
         let xobj = if xobj.is_empty() { String::new() } else { format!(" /XObject << {xobj}>>") };
+        let (secours, objets) = self.secours.objets(img_base + self.images.len());
+        let secours: String = secours.iter().map(|(nom, o)| format!(" /{nom} {o} 0 R")).collect();
         obj(&mut out, &mut offs, b"<< /Type /Catalog /Pages 2 0 R >>".to_vec());
         obj(&mut out, &mut offs, format!("<< /Type /Pages /Count {n} /Kids [{}] >>", kids.join(" ")).into_bytes());
         for f in ["Helvetica", "Helvetica-Bold", "Courier"] {
@@ -286,7 +366,7 @@ impl Writer {
             obj(
                 &mut out,
                 &mut offs,
-                format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {PW} {PH}] /Resources << /Font << /F1 3 0 R /F2 4 0 R /F3 5 0 R >>{xobj} >> /Contents {} 0 R >>", 7 + i * 2).into_bytes(),
+                format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {PW} {PH}] /Resources << /Font << /F1 3 0 R /F2 4 0 R /F3 5 0 R{secours} >>{xobj} >> /Contents {} 0 R >>", 7 + i * 2).into_bytes(),
             );
             let mut body = format!("<< /Length {} >>\nstream\n", content.len()).into_bytes();
             body.extend_from_slice(content);
@@ -298,6 +378,9 @@ impl Writer {
             body.extend_from_slice(data);
             body.extend_from_slice(b"\nendstream");
             obj(&mut out, &mut offs, body);
+        }
+        for o in objets {
+            obj(&mut out, &mut offs, o);
         }
         let xref = out.len();
         out.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", offs.len() + 1).as_bytes());
@@ -351,7 +434,7 @@ pub fn docx_to_pdf(blocks: &[Block], out: &Path) -> Result<(), String> {
                         let mut s = String::new();
                         let mut acc = 0.0;
                         for c in cell.chars() {
-                            acc += width(c, f, 10.0);
+                            acc += w.width(c, f, 10.0, false);
                             if acc > cw - 10.0 {
                                 s.push('…');
                                 break;
@@ -373,25 +456,31 @@ pub fn docx_to_pdf(blocks: &[Block], out: &Path) -> Result<(), String> {
 pub fn text_to_pdf(text: &str, out: &Path) -> Result<(), String> {
     let mut w = Writer::new();
     let size = 9.5;
-    let maxc = ((PW - 2.0 * M) / (0.6 * size)) as usize;
     for line in text.lines() {
         let line = line.replace('\t', "    ");
-        let chars: Vec<char> = line.chars().collect();
-        if chars.is_empty() {
-            w.need(size * 1.35);
-            w.y -= size * 1.35;
-            continue;
+        let mut morceaux = vec![String::new()];
+        let mut l = 0.0;
+        for c in line.chars() {
+            let cw = w.width(c, Font::Mono, size, false);
+            if l + cw > PW - 2.0 * M && l > 0.0 {
+                morceaux.push(String::new());
+                l = 0.0;
+            }
+            l += cw;
+            if let Some(m) = morceaux.last_mut() {
+                m.push(c);
+            }
         }
-        for chunk in chars.chunks(maxc) {
+        for m in morceaux {
             w.need(size * 1.35);
             w.y -= size * 1.35;
-            let s: String = chunk.iter().collect();
-            w.text(M, &s, Font::Mono, size);
+            if !m.is_empty() {
+                w.text(M, &m, Font::Mono, size);
+            }
         }
     }
     std::fs::write(out, w.finish()).map_err(|e| e.to_string())
 }
-
 
 // ---------------------------------------------------------------------------
 // Images → PDF (papiers officiels, justificatifs) : une page A4 par image,
@@ -517,12 +606,6 @@ pub fn page_of(img: &image::RgbaImage, scan: bool) -> PageImage {
     if scan {
         PageImage::Gray(scan_look(img))
     } else {
-        // fond blanc sous la transparence
-        let mut rgb = image::RgbImage::new(img.width(), img.height());
-        for (o, p) in rgb.pixels_mut().zip(img.pixels()) {
-            let a = p[3] as f32 / 255.0;
-            *o = image::Rgb([0, 1, 2].map(|c| (p[c] as f32 * a + 255.0 * (1.0 - a)) as u8));
-        }
-        PageImage::Color(rgb)
+        PageImage::Color(crate::convert::sur_blanc(img))
     }
 }

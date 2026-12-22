@@ -62,8 +62,9 @@ struct Entry {
     tag: u16,
     typ: u16,
     count: usize,
-    /// position des données de la valeur
+    /// position et taille des données de la valeur
     at: usize,
+    size: usize,
 }
 
 impl<'a> Tiff<'a> {
@@ -101,7 +102,7 @@ impl<'a> Tiff<'a> {
                 _ => 1,
             })?;
             let at = if size <= 4 { e + 8 } else { self.u32(e + 8)? as usize };
-            v.push(Entry { tag, typ, count, at });
+            v.push(Entry { tag, typ, count, at, size });
         }
         Some((v, self.u32(off + 2 + n * 12).unwrap_or(0) as usize))
     }
@@ -161,10 +162,10 @@ fn exif_into(tiff: &[u8], f: &mut Found) {
             f.date = Some(s);
         }
         if find(&ex, 0xA431).is_some() || find(&ex, 0xA435).is_some() || find(&ex, 0xA430).is_some() {
-            f.author.get_or_insert_with(|| "numéro de série / propriétaire".into());
+            f.author.get_or_insert_with(|| socle::tr!("numéro de série / propriétaire").into());
         }
         if f.camera.is_none() && find(&ex, 0xA434).is_some() {
-            f.camera = Some("objectif".into());
+            f.camera = Some(socle::tr!("objectif").into());
         }
         if find(&ex, 0x927C).is_some() {
             f.add("fabricant");
@@ -182,7 +183,7 @@ fn exif_into(tiff: &[u8], f: &mut Found) {
             };
             f.gps = Some(match (coord(1, 2), coord(3, 4)) {
                 (Some(a), Some(b)) => format!("{a}, {b}"),
-                _ => "position".into(),
+                _ => socle::tr!("position").into(),
             });
         }
 }
@@ -194,6 +195,203 @@ fn exif_orientation(o: u16) -> Vec<u8> {
     v.extend_from_slice(&o.to_be_bytes());
     v.extend_from_slice(&[0, 0, 0, 0, 0, 0]);
     v
+}
+
+// ---------------------------------------------------------------------------------------------
+// Infos gardées quand une image est réenregistrée ou convertie (JPEG, PNG, WebP)
+
+/// Date, appareil, réglages (EXIF) et profil de couleur d'une image.
+#[derive(Default, Clone)]
+pub struct Infos {
+    exif: Option<Vec<u8>>,
+    icc: Option<Vec<u8>>,
+    gps: bool,
+}
+
+const ICC_JPEG: &[u8] = b"ICC_PROFILE\0";
+
+/// Infos de `p` à reposer sur sa nouvelle version ; `gps` : la position aussi.
+pub fn infos(p: &Path, gps: bool) -> Infos {
+    let mut i = Infos { gps, ..Default::default() };
+    let mut debut = [0; 12];
+    if std::fs::File::open(p).and_then(|mut f| std::io::Read::read_exact(&mut f, &mut debut)).is_err() || detect(&debut).is_none() {
+        return i;
+    }
+    let Ok(b) = std::fs::read(p) else { return i };
+    match detect(&b) {
+        Some(Fmt::Jpeg) => {
+            let mut icc: Vec<&[u8]> = Vec::new();
+            for s in jpeg_segments(&b).map(|x| x.0).unwrap_or_default() {
+                let d = if s.2 >= s.1 + 4 { jpeg_payload(&b, s) } else { &[] };
+                if s.0 == 0xE1 && d.starts_with(b"Exif\0\0") {
+                    i.exif = Some(d[6..].to_vec());
+                } else if s.0 == 0xE2 && d.starts_with(ICC_JPEG) && d.len() > 14 {
+                    icc.push(&d[12..]);
+                }
+            }
+            icc.sort_by_key(|d| d[0]);
+            i.icc = Some(icc.iter().flat_map(|d| &d[2..]).copied().collect());
+        }
+        Some(Fmt::Png) => {
+            for (t, s, e) in png_chunks(&b).unwrap_or_default() {
+                let d = &b[s + 8..e - 4];
+                match t {
+                    b"eXIf" => i.exif = Some(d.to_vec()),
+                    b"iCCP" => {
+                        use std::io::Read;
+                        let z = d.iter().position(|c| *c == 0).and_then(|n| d.get(n + 2..)).unwrap_or(&[]);
+                        let mut v = Vec::new();
+                        let _ = flate2::read::ZlibDecoder::new(z).take(16 << 20).read_to_end(&mut v);
+                        i.icc = Some(v);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Some(Fmt::Webp) => {
+            for (t, s, e) in webp_chunks(&b).unwrap_or_default() {
+                let len = u32::from_le_bytes(b[s + 4..s + 8].try_into().unwrap_or([0; 4])) as usize;
+                let d = b.get(s + 8..(s + 8).saturating_add(len).min(e)).unwrap_or(&[]);
+                match &t {
+                    b"EXIF" => i.exif = Some(d.strip_prefix(b"Exif\0\0").unwrap_or(d).to_vec()),
+                    b"ICCP" => i.icc = Some(d.to_vec()),
+                    _ => {}
+                }
+            }
+        }
+        None => {}
+    }
+    // les pixels écrits sont en RVB : un profil CMJN ou gris ne leur va pas
+    i.icc = i.icc.filter(|c| c.get(16..20) == Some(b"RGB "));
+    i
+}
+
+/// EXIF d'une image réenregistrée : pixels déjà droits, nouvelles dimensions, sans l'ancienne
+/// miniature (elle montrerait l'image d'avant le rognage). Écrit sur place : les données du
+/// fabricant gardent leurs positions.
+fn exif_adapter(mut d: Vec<u8>, (w, h): (u32, u32), gps: bool) -> Option<Vec<u8>> {
+    let t = Tiff::new(&d)?;
+    let le = t.le;
+    let debut = t.u32(4)? as usize;
+    let (ifd0, suite) = t.ifd(debut)?;
+    let fin = debut + 2 + ifd0.len() * 12; // place du numéro de l'IFD suivant (miniature)
+    let long = |v: &[Entry], tag: u16| find(v, tag).and_then(|e| if e.typ == 3 { t.u16(e.at).map(|x| x as usize) } else { t.u32(e.at).map(|x| x as usize) });
+    let mut zeros = vec![fin..fin + 4];
+    if let Some((v, _)) = (suite != 0).then(|| t.ifd(suite)).flatten()
+        && let (Some(a), Some(n)) = (long(&v, 0x0201), long(&v, 0x0202)) {
+            zeros.push(a..a.saturating_add(n));
+        }
+    let position = ifd0.iter().position(|e| e.tag == 0x8825).filter(|_| !gps);
+    if let Some((v, _)) = position.and_then(|i| t.u32(ifd0[i].at)).and_then(|o| t.ifd(o as usize)) {
+        zeros.extend(v.iter().map(|e| e.at..e.at.saturating_add(e.size)));
+    }
+    let photo = find(&ifd0, 0x8769).and_then(|e| t.u32(e.at)).and_then(|o| t.ifd(o as usize)).map(|x| x.0).unwrap_or_default();
+    let valeurs: Vec<(usize, u16, u32)> = [(&ifd0, 0x0112, 1), (&ifd0, 0x0100, w), (&ifd0, 0x0101, h), (&photo, 0xA002, w), (&photo, 0xA003, h)].into_iter().filter_map(|(v, tag, x)| find(v, tag).map(|e| (e.at, e.typ, x))).collect();
+    let n = ifd0.len() as u16;
+    for r in zeros {
+        let r = r.start.min(d.len())..r.end.min(d.len());
+        d[r].fill(0);
+    }
+    for (at, typ, x) in valeurs {
+        let o: Vec<u8> = match (typ, le) {
+            (3, true) => (x as u16).to_le_bytes().into(),
+            (3, false) => (x as u16).to_be_bytes().into(),
+            (_, true) => x.to_le_bytes().into(),
+            (_, false) => x.to_be_bytes().into(),
+        };
+        d.get_mut(at..at + o.len())?.copy_from_slice(&o);
+    }
+    // l'entrée « position » elle-même s'en va : les suivantes remontent d'une place
+    if let Some(i) = position {
+        let e = debut + 2 + i * 12;
+        d.copy_within(e + 12..fin + 4, e);
+        d.get_mut(debut..debut + 2)?.copy_from_slice(&if le { (n - 1).to_le_bytes() } else { (n - 1).to_be_bytes() });
+    }
+    Some(d)
+}
+
+impl Infos {
+    #[cfg(test)]
+    pub fn icc_lu(&self) -> Option<&[u8]> {
+        self.icc.as_deref()
+    }
+
+    /// Pose les infos sur l'image qui vient d'être écrite dans `p`. Sans effet sur un format qui
+    /// ne sait pas les porter.
+    pub fn poser(&self, p: &Path, dims: (u32, u32)) -> Result<(), String> {
+        let exif = self.exif.clone().and_then(|e| exif_adapter(e, dims, self.gps));
+        let icc = self.icc.as_deref();
+        if exif.is_none() && icc.is_none() {
+            return Ok(());
+        }
+        let b = std::fs::read(p).map_err(|e| e.to_string())?;
+        let mut out = Vec::with_capacity(b.len() + 65536);
+        match detect(&b) {
+            Some(Fmt::Jpeg) => {
+                let segs = jpeg_segments(&b).ok_or_else(|| socle::tr!("fichier JPEG illisible").to_string())?.0;
+                let apres = segs.iter().take_while(|s| s.0 == 0xE0).last().map_or(2, |s| s.2);
+                out.extend_from_slice(&b[..apres]);
+                let mut segment = |m: u8, morceaux: &[&[u8]]| {
+                    let n = 2 + morceaux.iter().map(|x| x.len()).sum::<usize>();
+                    if n <= 65535 {
+                        out.extend_from_slice(&[0xFF, m]);
+                        out.extend_from_slice(&(n as u16).to_be_bytes());
+                        morceaux.iter().for_each(|x| out.extend_from_slice(x));
+                    }
+                };
+                if let Some(e) = &exif {
+                    segment(0xE1, &[b"Exif\0\0", e]);
+                }
+                let blocs: Vec<&[u8]> = icc.unwrap_or(&[]).chunks(65000).collect();
+                for (k, c) in blocs.iter().enumerate().filter(|_| blocs.len() < 256) {
+                    segment(0xE2, &[ICC_JPEG, &[k as u8 + 1, blocs.len() as u8], c]);
+                }
+                out.extend_from_slice(&b[apres..]);
+            }
+            Some(Fmt::Png) => {
+                let fin = png_chunks(&b).and_then(|c| c.first().map(|c| c.2)).ok_or_else(|| socle::tr!("fichier PNG illisible").to_string())?;
+                out.extend_from_slice(&b[..fin]); // signature et IHDR
+                if let Some(c) = icc {
+                    use std::io::Write;
+                    let mut z = flate2::write::ZlibEncoder::new(b"icc\0\0".to_vec(), flate2::Compression::default());
+                    let _ = z.write_all(c);
+                    png_chunk(b"iCCP", &z.finish().unwrap_or_default(), &mut out);
+                }
+                if let Some(e) = &exif {
+                    png_chunk(b"eXIf", e, &mut out);
+                }
+                out.extend_from_slice(&b[fin..]);
+            }
+            Some(Fmt::Webp) => {
+                let ch = webp_chunks(&b).ok_or_else(|| socle::tr!("fichier WebP illisible").to_string())?;
+                let alpha = ch.iter().any(|(t, s, _)| t == b"ALPH" || (t == b"VP8L" && b.get(s + 12).is_some_and(|x| x & 0x10 != 0)) || (t == b"VP8X" && b[s + 8] & 0x10 != 0));
+                let anime = ch.iter().any(|(t, ..)| t == b"ANIM");
+                let bloc = |t: &[u8; 4], d: &[u8], out: &mut Vec<u8>| {
+                    out.extend_from_slice(t);
+                    out.extend_from_slice(&(d.len() as u32).to_le_bytes());
+                    out.extend_from_slice(d);
+                    if d.len() % 2 == 1 {
+                        out.push(0);
+                    }
+                };
+                out.extend_from_slice(&b[..12]);
+                let drapeaux = icc.map_or(0, |_| 0x20) | if alpha { 0x10 } else { 0 } | exif.as_ref().map_or(0, |_| 0x08) | if anime { 0x02 } else { 0 };
+                let (w, h) = (dims.0.max(1) - 1, dims.1.max(1) - 1);
+                bloc(b"VP8X", &[drapeaux, 0, 0, 0, w as u8, (w >> 8) as u8, (w >> 16) as u8, h as u8, (h >> 8) as u8, (h >> 16) as u8], &mut out);
+                if let Some(c) = icc {
+                    bloc(b"ICCP", c, &mut out);
+                }
+                ch.iter().filter(|(t, ..)| !matches!(t, b"VP8X" | b"ICCP" | b"EXIF")).for_each(|(_, s, e)| out.extend_from_slice(&b[*s..*e]));
+                if let Some(e) = &exif {
+                    bloc(b"EXIF", e, &mut out);
+                }
+                let n = (out.len() - 8) as u32;
+                out[4..8].copy_from_slice(&n.to_le_bytes());
+            }
+            None => return Ok(()),
+        }
+        std::fs::write(p, out).map_err(|e| e.to_string())
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -353,14 +551,14 @@ fn png_analyse(b: &[u8]) -> Result<Found, String> {
         let d = &b[s + 8..e - 4];
         match *t {
             b"eXIf" => exif_into(d, &mut f),
-            b"tIME" => f.date = Some("date de modification".into()),
+            b"tIME" => f.date = Some(socle::tr!("date de modification").into()),
             b"tEXt" | b"zTXt" | b"iTXt" => {
                 let key = d.split(|c| *c == 0).next().unwrap_or(&[]);
                 match key {
                     b"XML:com.adobe.xmp" => f.add("xmp"),
-                    b"Software" => f.software = Some(String::from_utf8_lossy(d.get(key.len() + 1..).unwrap_or(&[])).trim().to_string()).filter(|s| !s.is_empty()).or(Some("logiciel".into())),
-                    b"Author" | b"Copyright" => f.author = Some("auteur".into()),
-                    b"Creation Time" => f.date = Some("date de création".into()),
+                    b"Software" => f.software = Some(String::from_utf8_lossy(d.get(key.len() + 1..).unwrap_or(&[])).trim().to_string()).filter(|s| !s.is_empty()).or(Some(socle::tr!("logiciel").into())),
+                    b"Author" | b"Copyright" => f.author = Some(socle::tr!("auteur").into()),
+                    b"Creation Time" => f.date = Some(socle::tr!("date de création").into()),
                     _ => f.add("texte"),
                 }
             }
@@ -552,11 +750,11 @@ pub fn clean_file(path: &Path, replace: bool, sauvegarde: &dyn Fn(&Path) -> Resu
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
 
     /// EXIF de test : appareil, logiciel, date, orientation `o`, GPS (48°51'23.76" N, 2°21'7.92" E) et miniature.
-    fn exif_complet(o: u16) -> Vec<u8> {
+    pub fn exif_complet(o: u16) -> Vec<u8> {
         let mut t = b"MM\0*\0\0\0\x08".to_vec();
         let ascii = |s: &str| -> Vec<u8> { s.bytes().chain([0]).collect() };
         // IFD0 : 7 entrées à 8 ; données après

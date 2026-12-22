@@ -80,7 +80,7 @@ Results are saved next to the original (never overwritten) and can be **dragged*
 | C | capture the current video frame |
 | V · G / H | subtitles on/off · subtitle offset −/+ 0.1 s |
 | Ctrl+F · Ctrl+H · Ctrl+G · Ctrl+E | find (with autocomplete: Tab completes) · replace · go to line · Read / Edit switch for Markdown (Ctrl+F also searches PDFs) |
-| Speed pill | click: faster · right click: slower · double click: 1× |
+| Speed (Workshop) | click: faster · right click: slower · double click: 1× — elsewhere: 0.5 to 2× in the side panel |
 | Tab · F / F11 | clean view · full screen |
 | Ctrl+O · Ctrl+W · Ctrl+Tab / Ctrl+Shift+Tab | open · close tab · next / previous tab |
 | PDF: ← → · + − | previous / next page · zoom |

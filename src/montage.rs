@@ -141,6 +141,7 @@ unsafe fn remux_inner(path: &str, out: &str, t0: f64, t1: f64, progress: &dyn Fn
             map.insert(*i, wi);
         }
         w.BeginWriting()?;
+        let fin = fin_reelle(&r, t1);
         r.SetCurrentPosition(&GUID::zeroed(), &pv_i64((t0 * 1e7) as i64))?;
         let video_idx = st.iter().find(|s| s.1).map(|s| s.0);
         let mut base: Option<i64> = None;
@@ -180,11 +181,17 @@ unsafe fn remux_inner(path: &str, out: &str, t0: f64, t1: f64, progress: &dyn Fn
             if let Some(wi) = map.get(&idx) {
                 w.WriteSample(*wi, &s)?;
             }
-            progress(((ts as f64 / 1e7 - t0) / (t1 - t0).max(0.01)).clamp(0.0, 1.0) as f32);
+            progress(((ts as f64 / 1e7 - t0) / (fin - t0).max(0.01)).clamp(0.0, 1.0) as f32);
         }
         w.Finalize()?;
         Ok(())
     }
+}
+
+/// Fin d'une plage pour l'avancement : au plus la durée du fichier (« jusqu'au bout » = 1e9 s).
+fn fin_reelle(r: &IMFSourceReader, t1: f64) -> f64 {
+    let d = crate::media::duration_of(r);
+    if d > 0.0 { t1.min(d) } else { t1 }
 }
 
 /// Réencodage H.264 + AAC : coupe précise à l'image près, ou recompression.
@@ -292,6 +299,7 @@ unsafe fn transcode_inner(path: &str, out: &str, t0: f64, t1: f64, max_h: u32, k
             return Err(Error::from(windows::Win32::Foundation::E_FAIL));
         }
         w.BeginWriting()?;
+        let fin = fin_reelle(&r, t1);
         if t0 > 0.0 {
             r.SetCurrentPosition(&GUID::zeroed(), &pv_i64((t0 * 1e7) as i64))?;
         }
@@ -324,7 +332,7 @@ unsafe fn transcode_inner(path: &str, out: &str, t0: f64, t1: f64, max_h: u32, k
             s.SetSampleTime(ts - start)?;
             w.WriteSample(*wi, &s)?;
             if Some(idx) == video_idx {
-                progress(((ts - start) as f64 / (end - start).max(1) as f64).clamp(0.0, 1.0) as f32);
+                progress(((ts as f64 / 1e7 - t0) / (fin - t0).max(0.01)).clamp(0.0, 1.0) as f32);
             }
         }
         w.Finalize()?;

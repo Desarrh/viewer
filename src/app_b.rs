@@ -184,7 +184,7 @@ impl App {
                 let strip = Rect::from_min_max(pos2(ap.left(), row.top() - 70.0), pos2(ap.right(), row.top() - 8.0));
                 if kind == Kind::Video {
                     let area = Rect::from_min_max(ap.min, pos2(ap.right(), strip.top() - 10.0));
-                    super::ui::video_dans(ui, area, m, p, None);
+                    super::ui::video_dans(ui, area, m, p, None, acts);
                 } else if let Some(pl) = &m.p {
                     texte(ui, ap.left_top() + vec2(0.0, 8.0), Align2::LEFT_TOP, &format!("{}  /  {}", hms(pl.time()), hms(pl.duration)), mono(22.0), p.text);
                 }
@@ -216,8 +216,11 @@ impl App {
                     texte(ui, pos2(x + 8.0, row.center().y), Align2::LEFT_CENTER, &format!("{}  /  {}", hms(pl.time()), hms(pl.duration)), mono(13.0), p.text);
                     x += 180.0;
                 }
-                let x = super::ui::vitesse_volume(ui, (x + 12.0).min(row.right() - 200.0), row.center().y, pl, false, p);
-                let _ = x;
+                let avant = pl.volume;
+                super::ui::vitesse_volume(ui, (x + 12.0).min(row.right() - 200.0), row.center().y, pl, false, p);
+                if pl.volume != avant {
+                    self.s.retenir_volume(pl);
+                }
             }
             View::Pdf(v) => super::ui::pdf_pages(ui, ap, v, p, false),
             View::Docx(b) => super::ui::docx_page(ui, ap, b, p),
@@ -288,7 +291,7 @@ impl App {
                     if out(ui, &mut ty, "annuler", Icon::Undo, false, tr!("Annuler (Ctrl+Z)"), 0.0).clicked() {
                         acts.push(Act::Undo);
                     }
-                    if out(ui, &mut ty, "copie", Icon::Save, false, tr!("Copie sans GPS ni infos (Ctrl+S)"), 0.0).clicked() {
+                    if out(ui, &mut ty, "copie", Icon::Save, false, tr!("Copie sans la position GPS (Ctrl+S)"), 0.0).clicked() {
                         acts.push(Act::Save(false));
                     }
                     if out(ui, &mut ty, "remplacer", Icon::Copy, false, tr!("Remplacer l'original (Ctrl+Maj+S) · sauvegarde 30 jours"), 0.0).clicked() {
@@ -510,7 +513,7 @@ impl App {
                 acts.push(Act::Edit("Rogner"));
             }
         } else if !v.history.is_empty() {
-            let h = format!("{} {} × {} · {}", tr!("Original"), v.orig.0, v.orig.1, v.history.iter().map(|h| tr!(h.as_str())).collect::<Vec<_>>().join(" · "));
+            let h = format!("{} {} × {} · {}", tr!("Original"), v.orig.0, v.orig.1, v.history.iter().map(|h| tr!(h.nom.as_str())).collect::<Vec<_>>().join(" · "));
             texte_max(ui, pos2(cx, y + 30.0), Align2::LEFT_TOP, &h, f(12.0), p.muted, cx1 - cx);
             y += 18.0;
         }
@@ -718,7 +721,7 @@ impl App {
             texte(ui, pos2(cx, y), Align2::LEFT_TOP, &txt, f(12.5), p.muted);
         }
         // boutons
-        let busy = self.job.is_some();
+        let busy = self.busy();
         let rb = Rect::from_min_size(pos2(cx1 - 128.0, cv.bottom() - 52.0), vec2(128.0, 36.0));
         if btn(ui, "convertir", rb, Genre::Principal, false, false, tr!("Convertir"), Some(Icon::Convert), &tr!("Convertir en {f}", f = tg.label()), p).clicked() && !busy {
             acts.push(Act::Convert);
@@ -745,8 +748,13 @@ impl App {
             let name = o.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
             let n = self.last_out.len();
             let lab = if n > 1 { format!("{name}  +{}", n - 1) } else { name };
-            let rr = Rect::from_min_max(pos2(cx, rb.top()), pos2(gauche - 40.0, rb.bottom()));
-            if rr.width() > 60.0 {
+            let mut rr = Rect::from_min_max(pos2(cx, rb.top()), pos2(gauche - 40.0, rb.bottom()));
+            if rr.width() < 120.0 {
+                // pas la place à côté des boutons (« Les 3 ») : sur sa propre ligne, au-dessus
+                let haut = if same > 1 && self.batch && tg == Target::Pdf && k == Kind::Image { 66.0 } else { 40.0 };
+                rr = Rect::from_min_max(pos2(cx, rb.top() - haut), pos2(cx1 - 40.0, rb.top() - haut + 36.0));
+            }
+            {
                 let resp = ui.interact(rr, egui::Id::unique("resultat"), Sense::click_and_drag());
                 icone(ui, pos2(rr.left() + 8.0, rr.center().y), 16.0, Icon::Drag, p.add);
                 texte_max(ui, pos2(rr.left() + 24.0, rr.center().y), Align2::LEFT_CENTER, &lab, f(13.0), if resp.hovered() { p.text } else { p.muted }, rr.width() - 28.0);

@@ -275,7 +275,8 @@ impl App {
         if self.maj.debut(&ctx) {
             self.s.maj = self.maj.reglages.clone();
         }
-        if self.maj.terminee() && !self.want_exit {
+        // un texte non enregistré ou une conversion en cours : l'ancienne version reste ouverte jusque-là
+        if self.maj.terminee() && !self.want_exit && !self.travaille() && !self.tabs.iter().any(|t| t.dirty()) {
             // la nouvelle version tourne : on enregistre et on quitte (l'aperçu en veille, ancienne version, quitte aussi)
             if let Some(exe) = &self.exe {
                 let _ = winx::programme(exe).arg("--quitter-apercu").spawn();
@@ -536,12 +537,15 @@ impl App {
         let p = self.pal;
         let ec = ctx.content_rect();
         let haut = if self.tabs.is_empty() || self.table { 14.0 } else { 58.0 }; // sous la barre du haut
-        if let Some(j) = &self.job {
+        if let Some(j) = self.jobs.first() {
             let fr = f32::from_bits(j.progress.load(Ordering::Relaxed));
             let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("progression")));
             let bar = Rect::from_min_size(ec.min, vec2(ec.width() * fr.clamp(0.02, 1.0), 3.0));
             painter.rect_filled(bar, CornerRadius::ZERO, p.accent);
-            let lab = format!("{} {}", j.label, tr!("{p} %", p = format!("{:.0}", fr * 100.0)));
+            let mut lab = format!("{} {}", j.label, tr!("{p} %", p = format!("{:.0}", fr * 100.0)));
+            if self.jobs.len() > 1 {
+                lab += &format!("  +{}", self.jobs.len() - 1);
+            }
             let r = painter.text(pos2(ec.center().x, ec.top() + haut), Align2::CENTER_TOP, lab, mono(12.0), p.text);
             self.occl.push(bar.union(r.expand(4.0)));
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
@@ -856,13 +860,23 @@ pub(super) fn format_papier(w: f32, h: f32) -> String {
     }
 }
 
-/// Boucle sur la sélection (lecture).
+/// Lecture en boucle : la plage choisie, sinon tout le fichier.
 pub(super) fn boucle(pl: &mut Player, sel: &(Option<f64>, Option<f64>), on: bool) {
-    if let (true, (Some(a), Some(b))) = (on, *sel) {
-        let t = pl.time();
-        if pl.playing() && b > a && t >= b && t < b + 0.6 {
-            pl.seek(a);
-        }
+    if !on || !(pl.playing() || pl.ended) {
+        return;
+    }
+    if let Some(t) = reprise(pl.time(), pl.ended, *sel) {
+        pl.seek(t);
+        pl.play();
+    }
+}
+
+/// Où reprendre la lecture en boucle (`None` : continuer). `finie` : la fin du fichier est atteinte,
+/// parfois un peu avant la fin de la plage.
+pub(super) fn reprise(t: f64, finie: bool, sel: (Option<f64>, Option<f64>)) -> Option<f64> {
+    match sel {
+        (Some(a), Some(b)) if b > a => (finie || (t >= b && t < b + 0.6)).then_some(a),
+        _ => finie.then_some(0.0),
     }
 }
 
@@ -971,7 +985,7 @@ pub(super) fn volume(ui: &Ui, x: f32, ym: f32, pl: &mut Player, p: &Palette) -> 
     let ri_resp = ui.interact(ri, egui::Id::unique("muet"), Sense::click());
     icone(ui, ri.center(), 18.0, if muted { Icon::Mute } else { Icon::VolumeLevel(lvl) }, if ri_resp.hovered() { p.text } else { p.muted });
     if ri_resp.on_hover_text(tr!("Muet")).clicked() {
-        pl.set_volume(if muted { 1.0 } else { 0.0 });
+        pl.set_volume(if muted { pl.avant } else { 0.0 });
     }
     let vol = Rect::from_min_size(pos2(x + 26.0, ym - 1.0), vec2(80.0, 2.0));
     ui.painter().rect_filled(vol, CornerRadius::ZERO, p.muted.gamma_multiply(0.5));
@@ -998,7 +1012,7 @@ pub(super) fn menu_taille(resp: &Response, acts: &mut Vec<Act>) {
 
 /// La vidéo, ajustée dans `area` : rectangle d'affichage (la carte graphique ou la copie CPU
 /// y dessine), sous-titres, clic = lecture / pause, double-clic = plein écran.
-pub(super) fn video_dans(ui: &mut Ui, area: Rect, m: &mut MedV, p: &Palette, bas_sous_titres: Option<f32>) {
+pub(super) fn video_dans(ui: &mut Ui, area: Rect, m: &mut MedV, p: &Palette, bas_sous_titres: Option<f32>, acts: &mut Vec<Act>) {
     m.vrect = None;
     if let Some(e) = &m.err {
         texte(ui, area.center(), Align2::CENTER_CENTER, &tr!("Lecture impossible : {e}", e = e), f(16.0), p.del);
@@ -1035,7 +1049,8 @@ pub(super) fn video_dans(ui: &mut Ui, area: Rect, m: &mut MedV, p: &Palette, bas
         }
     let r = ui.interact(m.vrect.unwrap_or(area), egui::Id::unique("video_area"), Sense::click());
     if r.double_clicked() {
-        ui.ctx().input_mut(|i| i.events.push(egui::Event::Key { key: Key::F11, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() }));
+        pl.toggle(); // le premier clic vient de changer lecture ou pause : on y revient
+        acts.push(Act::Fullscreen);
     } else if r.clicked() {
         pl.toggle();
     }
@@ -1049,7 +1064,7 @@ pub(super) fn texture_image(ui: &Ui, v: &mut ImgV) -> Option<egui::TextureId> {
     if v.dirty || v.tex.is_none() {
         let ci = match &v.disp {
             Some(ci) => ci.clone(),
-            None => ColorImage::from_rgba_unmultiplied([v.img.width() as usize, v.img.height() as usize], v.img.as_raw()),
+            None => display_copy(&v.img),
         };
         v.tex = Some(ui.ctx().load_texture("image", ci, TextureOptions::LINEAR));
         v.dirty = false;
@@ -1062,7 +1077,7 @@ pub(super) fn texture_image(ui: &Ui, v: &mut ImgV) -> Option<egui::TextureId> {
 /// un nouveau cadre ; proportion imposée par `ratio` (largeur / hauteur). Renvoie (échelle en
 /// pixels réels, rectangle de l'image).
 pub(super) fn image_canvas(ui: &mut Ui, area: Rect, v: &mut ImgV, p: &Palette, ratio: Option<f32>, damier: bool) -> Option<(f32, Rect)> {
-    let animated = v.anim.len() > 1 && v.history.is_empty();
+    let animated = v.anim.len() > 1;
     if animated && v.anim_tex.is_empty() {
         v.anim_tex = v.anim.iter().enumerate().map(|(i, (ci, _))| ui.ctx().load_texture(format!("gif{i}"), ci.clone(), TextureOptions::LINEAR)).collect();
     }
@@ -1123,6 +1138,14 @@ pub(super) fn image_canvas(ui: &mut Ui, area: Rect, v: &mut ImgV, p: &Palette, r
                 }
             }
             painter.image(tex_id, img_rect, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+            if !animated {
+                if v.geste.0 != img_rect {
+                    v.geste = (img_rect, Instant::now());
+                }
+                let mut net = v.net.take();
+                super::comparer::dessiner_net(ui, &painter, v, &mut net, v.geste.1, img_rect, img_rect.intersect(ui.clip_rect()));
+                v.net = net;
+            }
             out = Some((scale * ppp, img_rect.intersect(area)));
             if v.crop {
                 rognage(ui, &painter, &resp, img_rect, scale, v, ratio);
@@ -1392,6 +1415,8 @@ pub(super) fn docx_page(ui: &mut Ui, area: Rect, blocks: &[Block], p: &Palette) 
                 let w = (ui.available_width() - 16.0).clamp(300.0, 780.0);
                 let m = if w < 520.0 { 24 } else { 56 };
                 Frame::new().fill(paper).corner_radius(cr(2.0)).inner_margin(Margin::symmetric(m, 48)).show(ui, |ui| {
+                    // la page est toujours claire : les bandes des tableaux aussi, même en thème sombre
+                    ui.visuals_mut().faint_bg_color = Color32::from_rgb(0xEF, 0xEC, 0xE4);
                     ui.set_width(w - 2.0 * m as f32);
                     ui.with_layout(Layout::top_down(Align::Min), |ui| {
                         for b in blocks {

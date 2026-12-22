@@ -21,18 +21,28 @@ fn ts(s: &str) -> Option<f64> {
     Some(h * 3600.0 + m * 60.0 + sec)
 }
 
-/// Retire les balises simples (<i>, <b>, <font …>, {\an8}).
-fn clean(t: &str) -> String {
-    let mut out = String::new();
-    let mut depth = 0;
-    for c in t.chars() {
-        match c {
-            '<' | '{' => depth += 1,
-            '>' | '}' if depth > 0 => depth -= 1,
-            _ if depth == 0 => out.push(c),
-            _ => {}
+/// Retire les balises connues (<i>, </b>, <font …>, <c.jaune>, <v Nom>, <00:01.500>, {\an8}) ; un
+/// « < » ou une accolade du texte (« <3 », « a < b ») reste. ASS : tout ce qui est entre accolades.
+fn clean(t: &str, ass: bool) -> String {
+    let balise = |c: &str| {
+        let nom = c[1..c.len() - 1].trim_start_matches('/').trim_end_matches('/');
+        if c.starts_with('{') {
+            return ass || nom.starts_with('\\');
         }
+        let mot = nom.split([' ', '.', '\t', '\n']).next().unwrap_or_default().to_ascii_lowercase();
+        matches!(mot.as_str(), "i" | "b" | "u" | "s" | "c" | "v" | "font" | "span" | "lang" | "ruby" | "rt") || ts(nom).is_some()
+    };
+    let (mut out, mut reste) = (String::new(), t);
+    while let Some(i) = reste.find(['<', '{']) {
+        out.push_str(&reste[..i]);
+        reste = &reste[i..];
+        let n = reste.find(if reste.starts_with('<') { '>' } else { '}' }).filter(|n| balise(&reste[..=*n]));
+        if n.is_none() {
+            out.push_str(&reste[..1]);
+        }
+        reste = &reste[n.unwrap_or(0) + 1..];
     }
+    out.push_str(reste);
     out.trim().to_string()
 }
 
@@ -47,7 +57,7 @@ pub fn parse(text: &str) -> Vec<Cue> {
         // la fin peut être suivie de réglages VTT (« align:start »)
         let b = b.split_whitespace().next().unwrap_or("");
         let (Some(start), Some(end)) = (ts(a), ts(b)) else { continue };
-        let body = clean(&lines[i + 1..].join("\n"));
+        let body = clean(&lines[i + 1..].join("\n"), false);
         if !body.is_empty() {
             cues.push(Cue { start, end, text: body });
         }
@@ -61,7 +71,7 @@ pub fn parse(text: &str) -> Vec<Cue> {
 pub fn replique(brut: &str, ass: bool, start: f64, end: f64) -> Option<Cue> {
     let brut = brut.trim_matches(|c: char| c == '\0' || c.is_whitespace());
     let t = if ass { brut.splitn(9, ',').last()?.replace("\\N", "\n").replace("\\n", "\n").replace("\\h", " ") } else { brut.to_string() };
-    let text = clean(&t);
+    let text = clean(&t, ass);
     (!text.is_empty() && end > start).then_some(Cue { start, end, text })
 }
 
@@ -70,11 +80,8 @@ pub fn load(path: &Path) -> Option<Vec<Cue>> {
         return None; // un fichier de sous-titres de plus de 20 Mo n'en est pas un
     }
     let bytes = std::fs::read(path).ok()?;
-    let text = match String::from_utf8(bytes) {
-        Ok(s) => s,
-        // ancien fichier en Windows-1252 : on garde l'essentiel lisible
-        Err(e) => e.into_bytes().iter().map(|&b| b as char).collect(),
-    };
+    // comme un fichier texte : UTF-8, UTF-16 ou Windows-1252
+    let text = crate::textdoc::decode(&bytes, false)?.text;
     let c = parse(&text);
     if c.is_empty() { None } else { Some(c) }
 }

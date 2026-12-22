@@ -20,6 +20,8 @@ mod mkv;
 mod moments;
 mod montage;
 mod pdfgen;
+mod pdfpolice;
+mod retouche;
 mod smtc;
 #[cfg(feature = "capture")]
 mod seq;
@@ -192,7 +194,9 @@ impl Runner {
         app.sync_video(out.pixels_per_point);
         let now = app.media_now();
         // Créé à l'image suivante (≈ 45 ms dans un processus neuf) : la 1re image du fichier passe avant.
-        if now.is_some() && !self.smtc_tried && !self.smtc_soon {
+        // en essai, jamais : il prendrait les touches multimédia de l'utilisateur
+        if discret() {
+        } else if now.is_some() && !self.smtc_tried && !self.smtc_soon {
             self.smtc_soon = true;
             self.ctx.request_repaint();
         } else if now.is_some() && !self.smtc_tried {
@@ -214,7 +218,10 @@ impl Runner {
         let d_tes = t_tes.elapsed().as_secs_f64();
 
         if let Some(fs) = app.want_fullscreen.take() {
-            gfx.window.set_fullscreen(if fs { Some(Fullscreen::Borderless(None)) } else { None });
+            // en essai, l'interface seule change : une fenêtre invisible ne passe pas en plein écran
+            if !discret() {
+                gfx.window.set_fullscreen(if fs { Some(Fullscreen::Borderless(None)) } else { None });
+            }
             app.fullscreen = fs;
         }
         if app.title != self.title {
@@ -491,6 +498,9 @@ impl ApplicationHandler<UserEvent> for Runner {
                     // modifications non enregistrées : un second clic sur la croix quitte
                     gfx.window.request_redraw();
                 } else {
+                    if let Some(a) = self.app.as_mut() {
+                        a.arreter_travaux();
+                    }
                     self.save();
                     el.exit();
                 }
@@ -848,7 +858,8 @@ fn cli_convert(args: &[String]) -> i32 {
                 code = 1;
                 continue;
             };
-            let out = sortie.clone().unwrap_or_else(|| lot::dossier_sortie(&path, t));
+            // plusieurs dossiers vers la même sortie : un sous-dossier chacun
+            let out = sortie.clone().map(|s| if chemins.iter().filter(|c| std::path::Path::new(c).is_dir()).count() > 1 { s.join(path.file_name().unwrap_or_default()) } else { s }).unwrap_or_else(|| lot::dossier_sortie(&path, t));
             let liste = lot::lister(&path, recursif, Some(&out));
             let opts = convert::Opts { pdf_scan: std::env::var("LECTEUR_SCAN").is_ok(), ..Default::default() };
             let b = lot::convertir(&liste, t, &out, &opts, &lot::Avancement::default(), &|p| println!("{}", p.display()));
@@ -870,7 +881,12 @@ fn cli_convert(args: &[String]) -> i32 {
             continue;
         };
         let duration = if matches!(k, kind::Kind::Video) { 1e9 } else { 0.0 };
-        let src = convert::Source { path, kind: k, image: None, text: None, range: None, at: 0.0, duration, out_dir: None };
+        if let Some(s) = &sortie
+            && let Err(e) = std::fs::create_dir_all(s) {
+                eprintln!("{} : {e}", s.display());
+                return 1;
+            }
+        let src = convert::Source { path, kind: k, image: None, text: None, range: None, at: 0.0, duration, out_dir: sortie.clone() };
         let opts = convert::Opts { pdf_scan: std::env::var("LECTEUR_SCAN").is_ok(), ..Default::default() };
         match convert::run(&src, t, &opts, &|_| {}) {
             Ok(v) => v.iter().for_each(|p| println!("{}", p.display())),

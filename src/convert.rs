@@ -193,7 +193,7 @@ impl Default for Opts {
 pub struct Source {
     pub path: PathBuf,
     pub kind: Kind,
-    pub image: Option<image::RgbaImage>,
+    pub image: Option<std::sync::Arc<image::RgbaImage>>,
     pub text: Option<String>,
     pub range: Option<(f64, f64)>,
     pub at: f64,
@@ -202,103 +202,148 @@ pub struct Source {
     pub out_dir: Option<PathBuf>,
 }
 
+/// Un travail a été arrêté par l'utilisateur : `progress` déroule la pile avec ce marqueur (sans
+/// passer par le journal de plantage), et les fichiers provisoires sont effacés au passage.
+pub struct Annule;
+
+/// À appeler depuis `progress` quand l'arrêt est demandé.
+pub fn arreter() -> ! {
+    std::panic::resume_unwind(Box::new(Annule))
+}
+
+/// Fichier ou dossier en cours d'écriture, effacé s'il n'a pas reçu son nom définitif.
+struct Provisoire(PathBuf);
+impl Drop for Provisoire {
+    fn drop(&mut self) {
+        let _ = if self.0.is_dir() { std::fs::remove_dir_all(&self.0) } else { std::fs::remove_file(&self.0) };
+    }
+}
+
+/// Écrit `dir\stem.ext` (ou « stem (2).ext » s'il est pris) sous un nom provisoire, renommé à la
+/// fin : un travail interrompu ne laisse jamais un fichier incomplet qui a l'air bon.
+/// `ext` vide : un dossier.
+pub fn produire(dir: &Path, stem: &str, ext: &str, f: impl FnOnce(&Path) -> Result<(), String>) -> Result<PathBuf, String> {
+    static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+    let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let libre = |stem: &str| if ext.is_empty() { free_path(dir, stem, "").with_extension("") } else { free_path(dir, stem, ext) };
+    let tmp = Provisoire(libre(&format!("{stem}.{n}.{}", crate::kind::PROVISOIRE)));
+    f(&tmp.0)?;
+    let fin = libre(stem);
+    std::fs::rename(&tmp.0, &fin).map_err(|e| e.to_string())?;
+    Ok(fin)
+}
+
+/// Remplace `path` par ce que `f` écrit : l'original n'est touché qu'une fois tout écrit.
+pub fn remplacer(path: &Path, f: impl FnOnce(&Path) -> Result<(), String>) -> Result<(), String> {
+    let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+    let tmp = Provisoire(free_path(path.parent().unwrap_or(Path::new(".")), &format!("{stem}.{}", crate::kind::PROVISOIRE), &crate::kind::ext(path)));
+    f(&tmp.0)?;
+    std::fs::rename(&tmp.0, path).map_err(|e| e.to_string())
+}
+
 pub fn run(src: &Source, t: Target, o: &Opts, progress: &dyn Fn(f32)) -> Result<Vec<PathBuf>, String> {
     let path = src.path.to_string_lossy().to_string();
     let dir = src.out_dir.clone().unwrap_or_else(|| src.path.parent().unwrap_or(Path::new(".")).to_path_buf());
     let stem = src.path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "sortie".into());
-    let out = |ext: &str| free_path(&dir, &stem, ext);
+    let out = |f: &dyn Fn(&Path) -> Result<(), String>| produire(&dir, &stem, t.ext(), f).map(|p| vec![p]);
     match t.hub(src.kind) {
         Hub::Raster => {
             if src.kind == Kind::Pdf {
-                let folder = free_path(&dir, &format!("{stem}-pages"), "").with_extension("");
-                let doc_pages = crate::pdf::export_pngs(&path, &folder, o.pdf_width, progress)?;
-                if t != Target::Png {
-                    for i in 1..=doc_pages {
-                        let p = folder.join(format!("page-{i:03}.png"));
-                        let img = image::open(&p).map_err(|e| e.to_string())?.to_rgba8();
-                        save_raster(&img, &p.with_extension(t.ext()), t, o)?;
-                        let _ = std::fs::remove_file(&p);
+                return produire(&dir, &format!("{stem}-pages"), "", |folder| {
+                    let doc_pages = crate::pdf::export_pngs(&path, folder, o.pdf_width, progress)?;
+                    if t != Target::Png {
+                        for i in 1..=doc_pages {
+                            let p = folder.join(format!("page-{i:03}.png"));
+                            let img = image::open(&p).map_err(|e| e.to_string())?.to_rgba8();
+                            save_raster(&img, &p.with_extension(t.ext()), t, o)?;
+                            let _ = std::fs::remove_file(&p);
+                        }
                     }
-                }
-                return Ok(vec![folder]);
+                    Ok(())
+                })
+                .map(|p| vec![p]);
+            }
+            // GIF animé → WebP animé
+            if t == Target::Webp && src.image.is_none() && crate::kind::ext(&src.path) == "gif" && crate::retouche::est_anime(&src.path) {
+                return out(&|p| std::fs::write(p, crate::retouche::gif_vers_webp(&src.path, o.webp_quality, progress)?).map_err(|e| e.to_string()));
             }
             let img = if src.kind == Kind::Video {
-                let mut f = crate::media::video_frames(&path, src.at, src.at + 0.5, 1.0, 0, &|_| {}).map_err(|e| e.message().to_string())?;
+                let mut f = crate::media::video_frames(&path, src.at, src.at + 0.5, 1.0, 0, &|_| {}).map_err(|e| message(&e))?;
                 if f.is_empty() {
                     return Err(tr!("aucune image à cet instant").into());
                 }
-                f.remove(0)
+                std::sync::Arc::new(f.remove(0))
             } else {
                 match &src.image {
                     Some(i) => i.clone(),
-                    None => crate::wic::open_any(&src.path)?,
+                    None => std::sync::Arc::new(crate::wic::open_any(&src.path)?),
                 }
             };
-            let p = if src.kind == Kind::Video { free_path(&dir, &format!("{stem} {}", crate::kind::hms(src.at).replace(':', "m")), t.ext()) } else { out(t.ext()) };
-            if t == Target::Pdf {
-                crate::pdfgen::images_to_pdf(&[crate::pdfgen::page_of(&img, o.pdf_scan)], &p, 85)?;
-                progress(1.0);
-                return Ok(vec![p]);
-            }
-            save_raster(&img, &p, t, o)?;
+            let stem = if src.kind == Kind::Video { format!("{stem} {}", crate::kind::hms(src.at).replace(':', "m")) } else { stem.clone() };
+            let infos = if src.kind == Kind::Image { crate::meta::infos(&src.path, false) } else { Default::default() };
+            let p = produire(&dir, &stem, t.ext(), |p| {
+                if t == Target::Pdf {
+                    return crate::pdfgen::images_to_pdf(&[crate::pdfgen::page_of(&img, o.pdf_scan)], p, 85);
+                }
+                save_raster(&img, p, t, o)?;
+                infos.poser(p, img.dimensions())
+            })?;
             progress(1.0);
             Ok(vec![p])
         }
         Hub::Pcm => {
             // MP3 en flux quand c'est possible : une vidéo d'une heure ne passe pas par 700 Mo de PCM
             if t == Target::Mp3 {
-                let p = out(t.ext());
-                let ps = p.to_string_lossy().to_string();
-                match crate::media::write_mp3_stream(&path, src.range, &ps, o.mp3_kbps, progress) {
+                let fait = std::cell::Cell::new(false);
+                let r = out(&|p| match crate::media::write_mp3_stream(&path, src.range, &p.to_string_lossy(), o.mp3_kbps, progress) {
                     Ok(true) => {
                         progress(1.0);
-                        return Ok(vec![p]);
+                        fait.set(true);
+                        Ok(())
                     }
-                    Ok(false) => {}
-                    Err(e) => return Err(tr!("encodeur MP3 de Windows : {e}", e = e.message())),
+                    Ok(false) => Err(String::new()),
+                    Err(e) => {
+                        fait.set(true);
+                        Err(tr!("encodeur MP3 de Windows : {e}", e = message(&e)))
+                    }
+                });
+                if fait.get() {
+                    return r;
                 }
             }
-            let pcm = crate::media::decode_pcm(&path, src.range, &|f| progress(f * 0.5)).map_err(|e| e.message().to_string())?;
+            let pcm = crate::media::decode_pcm(&path, src.range, &|f| progress(f * 0.5)).map_err(|e| message(&e))?;
             if pcm.samples.is_empty() {
                 return Err(tr!("aucune piste audio").into());
             }
-            let p = out(t.ext());
-            let ps = p.to_string_lossy().to_string();
-            if t == Target::Wav {
-                crate::media::write_wav(&pcm, &ps)?;
-            } else {
-                crate::media::write_mp3(&pcm, &ps, o.mp3_kbps, &|f| progress(0.5 + f * 0.5))
-                    .map_err(|e| tr!("encodeur MP3 de Windows : {e}", e = e.message()))?;
-            }
-            Ok(vec![p])
+            out(&|p| {
+                let ps = p.to_string_lossy();
+                if t == Target::Wav { crate::media::write_wav(&pcm, &ps) } else { crate::media::write_mp3(&pcm, &ps, o.mp3_kbps, &|f| progress(0.5 + f * 0.5)).map_err(|e| tr!("encodeur MP3 de Windows : {e}", e = message(&e))) }
+            })
         }
         Hub::Frames => {
             let (t0, t1) = src.range.unwrap_or((src.at, (src.at + 5.0).min(src.duration.max(src.at + 0.1))));
-            let frames = crate::media::video_frames(&path, t0, t1, o.gif_fps, o.gif_width, &|f| progress(f * 0.6)).map_err(|e| e.message().to_string())?;
+            let frames = crate::media::video_frames(&path, t0, t1, o.gif_fps, o.gif_width, &|f| progress(f * 0.6)).map_err(|e| message(&e))?;
             if frames.is_empty() {
                 return Err(tr!("aucune image dans la plage").into());
             }
-            let p = out("gif");
-            write_gif(&p, frames, o.gif_fps, &|f| progress(0.6 + 0.4 * f))?;
-            Ok(vec![p])
+            out(&|p| write_gif(p, &frames, o.gif_fps, &|f| progress(0.6 + 0.4 * f)))
         }
         Hub::Stream => {
-            let (t0, t1) = src.range.unwrap_or((0.0, src.duration.max(1e6)));
+            let (t0, t1) = src.range.unwrap_or((0.0, 1e9)); // sans plage : jusqu'à la fin du fichier
             let suffix = if src.range.is_some() { tr!("extrait") } else { tr!("compressé") };
-            let p = free_path(&dir, &format!("{stem} ({suffix})"), "mp4");
-            crate::montage::transcode(&path, &p.to_string_lossy(), t0, t1, o.mp4_height, o.mp4_kbps, progress).map_err(|e| e.message().to_string())?;
-            Ok(vec![p])
+            produire(&dir, &format!("{stem} ({suffix})"), "mp4", |p| crate::montage::transcode(&path, &p.to_string_lossy(), t0, t1, o.mp4_height, o.mp4_kbps, progress).map_err(|e| message(&e))).map(|p| vec![p])
         }
         Hub::Doc => {
             if t == Target::Pdf {
-                let p = out("pdf");
                 progress(0.1);
-                if crate::pdfgen::word_export(&src.path, &p).is_err() {
-                    let b = crate::docx::parse(&path)?;
-                    crate::pdfgen::docx_to_pdf(&b, &p)?;
-                }
-                progress(1.0);
-                return Ok(vec![p]);
+                return out(&|p| {
+                    if crate::pdfgen::word_export(&src.path, p, progress).is_err() {
+                        let b = crate::docx::parse(&path)?;
+                        crate::pdfgen::docx_to_pdf(&b, p)?;
+                    }
+                    progress(1.0);
+                    Ok(())
+                });
             }
             let b = crate::docx::parse(&path)?;
             let s = match t {
@@ -306,9 +351,7 @@ pub fn run(src: &Source, t: Target, o: &Opts, progress: &dyn Fn(f32)) -> Result<
                 Target::Md => crate::docx::to_md(&b),
                 _ => crate::docx::to_html(&b, &stem),
             };
-            let p = out(t.ext());
-            std::fs::write(&p, s).map_err(|e| e.to_string())?;
-            Ok(vec![p])
+            out(&|p| std::fs::write(p, &s).map_err(|e| e.to_string()))
         }
         Hub::Text => {
             let text = match &src.text {
@@ -320,12 +363,11 @@ pub fn run(src: &Source, t: Target, o: &Opts, progress: &dyn Fn(f32)) -> Result<
                     }
                     pages.iter().enumerate().map(|(i, t)| format!("--- Page {} ---\n{t}\n", i + 1)).collect::<Vec<_>>().join("\n")
                 }
-                None => String::from_utf8_lossy(&std::fs::read(&src.path).map_err(|e| e.to_string())?).into_owned(),
+                // même lecture qu'à l'ouverture : UTF-8, UTF-16 ou Windows-1252
+                None => crate::textdoc::decode(&std::fs::read(&src.path).map_err(|e| e.to_string())?, false).ok_or(tr!("fichier binaire"))?.text,
             };
             if t == Target::Pdf {
-                let p = out("pdf");
-                crate::pdfgen::text_to_pdf(&text, &p)?;
-                return Ok(vec![p]);
+                return out(&|p| crate::pdfgen::text_to_pdf(&text, p));
             }
             let s = if t == Target::Html {
                 format!(
@@ -337,55 +379,88 @@ pub fn run(src: &Source, t: Target, o: &Opts, progress: &dyn Fn(f32)) -> Result<
             } else {
                 text
             };
-            let p = out(t.ext());
-            std::fs::write(&p, s).map_err(|e| e.to_string())?;
-            Ok(vec![p])
+            out(&|p| std::fs::write(p, &s).map_err(|e| e.to_string()))
         }
     }
 }
 
-/// GIF optimisé : seuls les pixels qui changent d'une image à l'autre sont écrits
-/// (les autres sont transparents et laissent voir l'image précédente), comme les
-/// encodeurs « optimisés » (gifsicle, ezgif). Divise souvent la taille par 3 à 10.
-pub fn write_gif(p: &Path, frames: Vec<image::RgbaImage>, fps: f64, progress: &dyn Fn(f32)) -> Result<(), String> {
-    let Some(first) = frames.first() else { return Err(tr!("aucune image").into()) };
-    let (w, h) = (first.width() as u16, first.height() as u16);
-    let f = std::fs::File::create(p).map_err(|e| e.to_string())?;
-    let mut enc = gif::Encoder::new(std::io::BufWriter::new(f), w, h, &[]).map_err(|e| e.to_string())?;
-    enc.set_repeat(gif::Repeat::Infinite).map_err(|e| e.to_string())?;
-    let delay = (100.0 / fps).round() as u16;
-    let n = frames.len();
-    let mut prev: Option<image::RgbaImage> = None;
-    for (i, fr) in frames.into_iter().enumerate() {
-        let mut px = fr.clone().into_raw();
-        if let Some(pv) = &prev {
-            for (d, s) in px.as_chunks_mut::<4>().0.iter_mut().zip(pv.as_raw().chunks_exact(4)) {
-                let diff = (d[0] as i32 - s[0] as i32).abs() + (d[1] as i32 - s[1] as i32).abs() + (d[2] as i32 - s[2] as i32).abs();
-                if diff < 18 {
-                    d[3] = 0;
-                }
+/// GIF écrit image par image. Optimisé : seuls les pixels qui changent d'une image à l'autre sont
+/// écrits (les autres sont transparents et laissent voir l'image précédente), comme gifsicle ou
+/// ezgif : souvent 3 à 10 fois plus petit. `transparent` : le GIF a de vrais trous, chaque image
+/// est alors écrite entière.
+pub struct EcritGif {
+    enc: gif::Encoder<std::io::BufWriter<std::fs::File>>,
+    vue: Option<image::RgbaImage>,
+    transparent: bool,
+}
+
+impl EcritGif {
+    pub fn new(p: &Path, (w, h): (u32, u32), boucle: gif::Repeat, transparent: bool) -> Result<EcritGif, String> {
+        let (Ok(w), Ok(h)) = (u16::try_from(w), u16::try_from(h)) else { return Err(tr!("GIF : 65 535 px max").into()) };
+        let f = std::fs::File::create(p).map_err(|e| e.to_string())?;
+        let mut enc = gif::Encoder::new(std::io::BufWriter::new(f), w, h, &[]).map_err(|e| e.to_string())?;
+        enc.set_repeat(boucle).map_err(|e| e.to_string())?;
+        Ok(EcritGif { enc, vue: None, transparent })
+    }
+
+    /// `delai` en centièmes de seconde.
+    pub fn ajouter(&mut self, fr: image::RgbaImage, delai: u16) -> Result<(), String> {
+        let (w, h) = (fr.width() as u16, fr.height() as u16);
+        let mut px = fr.as_raw().clone();
+        let change = |d: &[u8], s: &[u8]| (0..3).map(|c| (d[c] as i32 - s[c] as i32).abs()).sum::<i32>() >= 18;
+        if let Some(vue) = self.vue.as_mut().filter(|_| !self.transparent) {
+            for (d, v) in px.as_chunks_mut::<4>().0.iter_mut().zip(vue.as_mut().as_chunks_mut::<4>().0) {
+                // l'image « vue » = la précédente + les pixels changés
+                if change(d, v) { v.copy_from_slice(d) } else { d[3] = 0 }
             }
+        } else {
+            self.vue = Some(fr);
         }
         let mut frame = gif::Frame::from_rgba_speed(w, h, &mut px, 10);
-        frame.delay = delay;
-        frame.dispose = gif::DisposalMethod::Keep;
-        enc.write_frame(&frame).map_err(|e| e.to_string())?;
-        // L'image « vue » = la précédente + les pixels changés.
-        prev = Some(match prev {
-            Some(mut pv) => {
-                for (d, s) in pv.as_mut().as_chunks_mut::<4>().0.iter_mut().zip(fr.as_raw().chunks_exact(4)) {
-                    let diff = (d[0] as i32 - s[0] as i32).abs() + (d[1] as i32 - s[1] as i32).abs() + (d[2] as i32 - s[2] as i32).abs();
-                    if diff >= 18 {
-                        d.copy_from_slice(s);
-                    }
-                }
-                pv
-            }
-            None => fr,
-        });
-        progress((i + 1) as f32 / n as f32);
+        frame.delay = delai;
+        frame.dispose = if self.transparent { gif::DisposalMethod::Background } else { gif::DisposalMethod::Keep };
+        self.enc.write_frame(&frame).map_err(|e| e.to_string())
+    }
+}
+
+pub fn write_gif(p: &Path, frames: &[image::RgbaImage], fps: f64, progress: &dyn Fn(f32)) -> Result<(), String> {
+    let Some(first) = frames.first() else { return Err(tr!("aucune image").into()) };
+    let mut g = EcritGif::new(p, first.dimensions(), gif::Repeat::Infinite, false)?;
+    for (i, fr) in frames.iter().enumerate() {
+        g.ajouter(fr.clone(), (100.0 / fps).round() as u16)?;
+        progress((i + 1) as f32 / frames.len() as f32);
     }
     Ok(())
+}
+
+/// Texte d'une erreur de Windows, qui est parfois vide.
+pub fn message(e: &windows::core::Error) -> String {
+    let m = e.message();
+    if m.trim().is_empty() { tr!("erreur Windows {c}", c = format!("{:#010X}", e.code().0)) } else { m.trim().to_string() }
+}
+
+/// Image posée sur du blanc, pour les formats sans transparence.
+pub fn sur_blanc(img: &image::RgbaImage) -> image::RgbImage {
+    let mut o = image::RgbImage::new(img.width(), img.height());
+    for (o, p) in o.pixels_mut().zip(img.pixels()) {
+        let a = p[3] as u32;
+        *o = if a == 255 { image::Rgb([p[0], p[1], p[2]]) } else { image::Rgb([0, 1, 2].map(|c| ((p[c] as u32 * a + 255 * (255 - a) + 127) / 255) as u8)) };
+    }
+    o
+}
+
+/// Format d'enregistrement d'une image retouchée ; `None` : Viewer lit ce format sans l'écrire.
+pub fn format_ecrit(ext: &str) -> Option<Target> {
+    Some(match ext {
+        "jpg" | "jpeg" | "jpe" | "jfif" => Target::Jpg,
+        "webp" => Target::Webp,
+        "bmp" | "dib" => Target::Bmp,
+        "tif" | "tiff" => Target::Tiff,
+        "ico" => Target::Ico,
+        "gif" => Target::Gif,
+        "png" => Target::Png,
+        _ => return None,
+    })
 }
 
 pub fn save_raster(img: &image::RgbaImage, p: &Path, t: Target, o: &Opts) -> Result<(), String> {
@@ -396,7 +471,7 @@ pub fn save_raster(img: &image::RgbaImage, p: &Path, t: Target, o: &Opts) -> Res
     }
     match t {
         Target::Jpg => {
-            let rgb = image::DynamicImage::ImageRgba8(img.clone()).to_rgb8();
+            let rgb = sur_blanc(img);
             let f = std::fs::File::create(p).map_err(|e| e.to_string())?;
             let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(std::io::BufWriter::new(f), o.jpg_quality);
             enc.encode_image(&rgb).map_err(e)
@@ -407,7 +482,7 @@ pub fn save_raster(img: &image::RgbaImage, p: &Path, t: Target, o: &Opts) -> Res
             let s = image::imageops::resize(img, w, h, image::imageops::FilterType::Lanczos3);
             s.save_with_format(p, F::Ico).map_err(e)
         }
-        Target::Bmp => image::DynamicImage::ImageRgba8(img.clone()).to_rgb8().save_with_format(p, F::Bmp).map_err(e),
+        Target::Bmp => sur_blanc(img).save_with_format(p, F::Bmp).map_err(e),
         Target::Png => img.save_with_format(p, F::Png).map_err(e),
         Target::Webp if o.webp_quality < 100 => {
             let enc = webp::Encoder::from_rgba(img.as_raw(), img.width(), img.height());

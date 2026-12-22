@@ -131,7 +131,10 @@ pub fn assombrir(c: Color32, fond: Color32) -> Color32 {
     o
 }
 
-/// Occurrences de `needle` dans `hay`, en indices de caractères (au plus 20 000).
+/// Au plus autant d'occurrences listées (« Tout remplacer » les prend toutes).
+const MAX_TROUVES: usize = 20_000;
+
+/// Occurrences de `needle` dans `hay`, en indices de caractères (au plus `MAX_TROUVES`).
 pub fn find_all(hay: &str, needle: &str, case: bool) -> Vec<(usize, usize)> {
     if needle.is_empty() {
         return Vec::new();
@@ -153,11 +156,70 @@ pub fn find_all(hay: &str, needle: &str, case: bool) -> Vec<(usize, usize)> {
         last_c += hay[last_b..b].chars().count();
         last_b = b;
         out.push((last_c, last_c + nlen));
-        if out.len() >= 20_000 {
+        if out.len() >= MAX_TROUVES {
             break;
         }
     }
     out
+}
+
+/// Remplace toutes les occurrences de `needle`, sans plafond.
+pub fn tout_remplacer(text: &mut String, needle: &str, par: &str, case: bool) {
+    if needle.is_empty() {
+        return;
+    }
+    let (h, n) = (text.to_lowercase(), needle.to_lowercase());
+    // même règle que `find_all` : casse respectée si les minuscules changent les longueurs
+    if case || h.len() != text.len() || n.len() != needle.len() {
+        *text = text.replace(needle, par);
+        return;
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut last = 0;
+    for (b, _) in h.match_indices(&n) {
+        let (Some(avant), true) = (text.get(last..b), text.is_char_boundary(b + n.len())) else { continue };
+        out.push_str(avant);
+        out.push_str(par);
+        last = b + n.len();
+    }
+    out.push_str(&text[last..]);
+    *text = out;
+}
+
+/// Champ de recherche, nombre de résultats, précédent et suivant. Renvoie 0, −1 ou +1 (aller au
+/// précédent, au suivant), 2 (la recherche a changé : aller au premier).
+fn champ_recherche(ui: &mut Ui, st: &mut EditState, text: &str, n: usize, p: &Palette, hist: &mut History) -> i32 {
+    st.sac.index(text, hist);
+    let ar = st.sac.field(ui, p, egui::Id::unique("find_field"), &mut st.find, tr!("Rechercher"), 240.0, hist);
+    let r = ar.response.clone();
+    if st.focus_find {
+        r.request_focus();
+        st.focus_find = false;
+    }
+    let mut go: i32 = if r.changed() || ar.completed { 2 } else { 0 };
+    let vide = st.find.is_empty();
+    let count = if vide { String::new() } else if n == 0 { tr!("aucun résultat").into() } else { format!("{} / {}", st.hit + 1, combien(n)) };
+    ui.label(RichText::new(count).size(12.0).color(if n == 0 && !vide { p.del } else { p.muted }));
+    let lk = Look { fg: p.text, bg: Color32::TRANSPARENT, hover: p.hover_bg, round: false };
+    if icons::button(ui, Icon::StepBack, 28.0, lk, tr!("Précédent (Maj+Entrée)")).clicked() {
+        go = -1;
+    }
+    if icons::button(ui, Icon::StepFwd, 28.0, lk, tr!("Suivant (Entrée)")).clicked() {
+        go = 1;
+    }
+    if ar.submitted.is_some() {
+        go = if ui.input(|i| i.modifiers.shift) { -1 } else { 1 };
+        st.focus_find = true;
+    }
+    if n > 0 && go.abs() == 1 {
+        st.hit = (st.hit as i64 + go as i64).rem_euclid(n as i64) as usize;
+    }
+    go
+}
+
+/// Nombre de résultats ; la liste s'arrête à `MAX_TROUVES`.
+fn combien(n: usize) -> String {
+    if n >= MAX_TROUVES { format!("{MAX_TROUVES}+") } else { n.to_string() }
 }
 
 fn byte_of(s: &str, ci: usize) -> usize {
@@ -223,10 +285,34 @@ pub fn show(ui: &mut Ui, text: &mut String, lang: &str, wrap: &mut bool, st: &mu
         st.md.check_len(text.len());
     }
     if is_md && st.preview {
-        // Lecture : la page mise en forme, sans les outils de recherche
+        // Lecture : la page mise en forme ; la recherche va d'un paragraphe à l'autre
+        st.find_open &= !esc;
+        st.md.cherche = if st.find_open { st.find.trim().to_lowercase() } else { String::new() };
+        let trouves = st.md.trouves();
+        st.hit = if st.hit < trouves.len() { st.hit } else { 0 };
         Frame::new().fill(p.surface).inner_margin(Margin::symmetric(10, 6)).stroke(Stroke::new(1.0, p.border)).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.horizontal(|ui| mode_md(ui, st, p, read_only));
+            ui.horizontal(|ui| {
+                mode_md(ui, st, p, read_only);
+                let lk = Look { fg: p.text, bg: Color32::TRANSPARENT, hover: p.hover_bg, round: false };
+                if !st.find_open {
+                    if icons::button(ui, Icon::Search, 28.0, lk, tr!("Rechercher (Ctrl+F)")).clicked() {
+                        (st.find_open, st.focus_find) = (true, true);
+                    }
+                    return;
+                }
+                let go = champ_recherche(ui, st, text, trouves.len(), p, hist);
+                if go == 2 {
+                    st.hit = 0;
+                    st.md.cherche = st.find.trim().to_lowercase();
+                    st.md.aller(st.md.trouves().first().copied());
+                } else if go != 0 {
+                    st.md.aller(trouves.get(st.hit).copied());
+                }
+                if icons::button(ui, Icon::Close, 28.0, lk, tr!("Fermer (Échap)")).clicked() {
+                    st.find_open = false;
+                }
+            });
         });
         crate::md::show(ui, &mut st.md, text, p);
         return;
@@ -249,6 +335,8 @@ pub fn show(ui: &mut Ui, text: &mut String, lang: &str, wrap: &mut bool, st: &mu
             let choisi = |on: bool| Look { bg: if on { p.sel_bg } else { Color32::TRANSPARENT }, ..lk };
             if is_md {
                 mode_md(ui, st, p, read_only);
+            } else {
+                modifie_ailleurs(ui, st, p);
             }
             if !st.find_open {
                 if icons::button(ui, Icon::Search, 28.0, lk, tr!("Rechercher (Ctrl+F)")).clicked() {
@@ -261,44 +349,13 @@ pub fn show(ui: &mut Ui, text: &mut String, lang: &str, wrap: &mut bool, st: &mu
                     st.focus_find = true;
                 }
             } else {
-                st.sac.index(text, hist);
-                let fid = egui::Id::unique("find_field");
-                let ar = st.sac.field(ui, p, fid, &mut st.find, tr!("Rechercher"), 240.0, hist);
-                let r = ar.response.clone();
-                if st.focus_find {
-                    r.request_focus();
-                    st.focus_find = false;
-                }
-                if r.changed() {
-                    st.hit = 0;
-                    if let Some(h0) = find_all(text, &st.find, st.case).first() {
-                        st.jump = Some(*h0);
+                match champ_recherche(ui, st, text, hits.len(), p, hist) {
+                    0 => {}
+                    2 => {
+                        st.hit = 0;
+                        st.jump = find_all(text, &st.find, st.case).first().copied().or(st.jump);
                     }
-                }
-                if ar.completed {
-                    st.hit = 0;
-                    if let Some(h0) = find_all(text, &st.find, st.case).first() {
-                        st.jump = Some(*h0);
-                    }
-                }
-                let enter = ar.submitted.is_some();
-                let shift = ui.input(|i| i.modifiers.shift);
-                let count = if st.find.is_empty() { String::new() } else if hits.is_empty() { tr!("aucun résultat").into() } else { format!("{} / {}", st.hit + 1, hits.len()) };
-                ui.label(RichText::new(count).size(12.0).color(if hits.is_empty() && !st.find.is_empty() { p.del } else { p.muted }));
-                let mut go: i32 = 0;
-                if icons::button(ui, Icon::StepBack, 28.0, lk, tr!("Précédent (Maj+Entrée)")).clicked() {
-                    go = -1;
-                }
-                if icons::button(ui, Icon::StepFwd, 28.0, lk, tr!("Suivant (Entrée)")).clicked() {
-                    go = 1;
-                }
-                if enter {
-                    go = if shift { -1 } else { 1 };
-                    st.focus_find = true;
-                }
-                if go != 0 && !hits.is_empty() {
-                    st.hit = (st.hit as i64 + go as i64).rem_euclid(hits.len() as i64) as usize;
-                    st.jump = Some(hits[st.hit]);
+                    _ => st.jump = hits.get(st.hit).copied().or(st.jump),
                 }
                 if ui.add(egui::Button::new(RichText::new("Aa").size(12.5).strong()).selected(st.case)).on_hover_text(tr!("Respecter la casse")).clicked() {
                     st.case = !st.case;
@@ -348,17 +405,8 @@ pub fn show(ui: &mut Ui, text: &mut String, lang: &str, wrap: &mut bool, st: &mu
                         st.jump = Some(*h);
                     }
                 }
-                if ui.add_enabled(!hits.is_empty(), egui::Button::new(RichText::new(tr!("Tout remplacer ({c})", c = hits.len())).size(12.5))).clicked() {
-                    let mut out = String::with_capacity(text.len());
-                    let mut last = 0usize;
-                    for (a, b) in &hits {
-                        let (ba, bb) = (byte_of(text, *a), byte_of(text, *b));
-                        out.push_str(&text[last..ba]);
-                        out.push_str(&st.repl);
-                        last = bb;
-                    }
-                    out.push_str(&text[last..]);
-                    *text = out;
+                if ui.add_enabled(!hits.is_empty(), egui::Button::new(RichText::new(tr!("Tout remplacer ({c})", c = combien(hits.len()))).size(12.5))).clicked() {
+                    tout_remplacer(text, &st.find, &st.repl, st.case);
                 }
             });
         }
@@ -479,7 +527,7 @@ pub fn show(ui: &mut Ui, text: &mut String, lang: &str, wrap: &mut bool, st: &mu
     });
 }
 
-/// Bascule Lecture / Édition d'un fichier Markdown, et avertissement si le fichier a changé sur le disque.
+/// Bascule Lecture / Édition d'un fichier Markdown.
 fn mode_md(ui: &mut Ui, st: &mut EditState, p: &Palette, read_only: bool) {
     let mut i = usize::from(!st.preview);
     if read_only {
@@ -492,6 +540,11 @@ fn mode_md(ui: &mut Ui, st: &mut EditState, p: &Palette, read_only: bool) {
         st.preview = i == 0;
     }
     ui.label(RichText::new(tr!("Ctrl+E")).size(11.5).color(p.muted));
+    modifie_ailleurs(ui, st, p);
+}
+
+/// Avertissement et bouton « Recharger » quand le fichier a changé sur le disque.
+fn modifie_ailleurs(ui: &mut Ui, st: &mut EditState, p: &Palette) {
     if st.disk_changed {
         ui.label(RichText::new(tr!("⚠ Fichier modifié ailleurs")).size(12.5).color(p.live));
         if ui.add(egui::Button::new(RichText::new(tr!("Recharger")).size(12.5))).on_hover_text(tr!("Vos modifications seront perdues")).clicked() {

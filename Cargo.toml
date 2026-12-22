@@ -35,6 +35,8 @@ drag = "2.1.1"
 hound = "3.5"
 gif = "0.14"
 flate2 = "1"
+# polices de secours des PDF écrits (déjà compilé pour egui)
+skrifa = { version = "0.44", default-features = false, features = ["std"] }
 webp = { version = "0.3", default-features = false }
 zip = { version = "9", default-features = false, features = ["deflate"] }
 quick-xml = "0.38"
