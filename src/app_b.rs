@@ -23,10 +23,9 @@ pub(super) struct Vignette {
 }
 
 /// Vignettes du dossier, faites dans un fil en priorité basse (les plus proches du fichier
-/// ouvert d'abord, au plus 80 images), annulées quand le dossier change.
+/// ouvert d'abord, au plus 80), annulées quand le dossier change. Gardées sur disque.
 pub(super) struct Planche {
-    /// dossier et nombre de fichiers (la liste est relue à chaque fichier ouvert)
-    liste: (PathBuf, usize),
+    liste: Arc<Vec<PathBuf>>,
     centre: usize,
     pub items: Vec<Vignette>,
     rx: Receiver<(usize, image::RgbaImage)>,
@@ -35,29 +34,44 @@ pub(super) struct Planche {
 
 const MAX_VIGNETTES: usize = 80;
 
+/// Vignettes sur disque (clé : chemin, date, taille). Un essai n'écrit pas dans le vrai dossier.
+pub(super) fn cache_vignettes() -> socle::images::DiskCache {
+    if cfg!(test) {
+        return socle::images::DiskCache { dir: std::env::temp_dir().join(format!("viewer-vignettes-{}", std::process::id())) };
+    }
+    socle::images::DiskCache::for_app(crate::app_name())
+}
+
 impl Planche {
-    fn new(nb: &[PathBuf], centre: usize, wake: Arc<dyn Fn() + Send + Sync>) -> Planche {
-        let items: Vec<Vignette> = nb.iter().map(|p| {
+    /// `avant` : la planche remplacée, dont les vignettes des mêmes fichiers sont reprises.
+    fn new(liste: Arc<Vec<PathBuf>>, centre: usize, avant: Option<Planche>, wake: Arc<dyn Fn() + Send + Sync>) -> Planche {
+        let mut items: Vec<Vignette> = liste.iter().map(|p| {
             let kind = kind::of(p);
             Vignette { kind, tex: None, ratio: if kind == Kind::Image { 1.5 } else { 0.75 } }
         }).collect();
-        let mut ordre: Vec<usize> = (0..nb.len()).filter(|i| items[*i].kind == Kind::Image).collect();
+        if let Some(a) = avant.filter(|a| a.liste.first().and_then(|p| p.parent()) == liste.first().and_then(|p| p.parent())) {
+            let rang: std::collections::HashMap<&PathBuf, usize> = liste.iter().enumerate().map(|(i, p)| (p, i)).collect();
+            for (p, v) in a.liste.iter().zip(a.items) {
+                if v.tex.is_some() && let Some(i) = rang.get(p).filter(|i| i.abs_diff(centre) <= MAX_VIGNETTES) {
+                    items[*i] = v;
+                }
+            }
+        }
+        let mut ordre: Vec<usize> = (0..liste.len()).filter(|i| items[*i].kind == Kind::Image).collect();
         ordre.sort_by_key(|i| i.abs_diff(centre));
         ordre.truncate(MAX_VIGNETTES);
-        let chemins: Vec<(usize, PathBuf)> = ordre.into_iter().map(|i| (i, nb[i].clone())).collect();
+        let chemins: Vec<(usize, PathBuf)> = ordre.into_iter().filter(|i| items[*i].tex.is_none()).map(|i| (i, liste[i].clone())).collect();
         let (tx, rx) = std::sync::mpsc::channel();
         let cancel = socle::Cancel::new();
         let c2 = cancel.clone();
         std::thread::spawn(move || {
-            unsafe {
-                use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
-                let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
-            }
+            super::priorite_basse();
+            let cache = cache_vignettes();
             for (i, p) in chemins {
                 if c2.is_cancelled() {
                     return;
                 }
-                if let Ok(img) = socle::images::thumbnail(&p, 240, &c2) {
+                if let Ok(img) = socle::images::thumbnail_cached(&cache, &p, 240, &c2) {
                     if tx.send((i, img)).is_err() {
                         return;
                     }
@@ -65,8 +79,7 @@ impl Planche {
                 }
             }
         });
-        let dossier = nb.first().and_then(|p| p.parent()).map(Path::to_path_buf).unwrap_or_default();
-        Planche { liste: (dossier, nb.len()), centre, items, rx, _job: crate::moments::CancelOnDrop(cancel) }
+        Planche { liste, centre, items, rx, _job: crate::moments::CancelOnDrop(cancel) }
     }
 
     fn recevoir(&mut self, ctx: &egui::Context) {
@@ -94,14 +107,10 @@ fn icone_de(k: Kind) -> Icon {
 impl App {
     /// Vignettes du dossier de l'onglet actif (refaites si le dossier change ou si l'on s'éloigne
     /// des vignettes déjà faites).
-    pub(super) fn assurer_planche(&mut self, ctx: &egui::Context, nb: &[PathBuf], pos: Option<usize>) {
+    pub(super) fn assurer_planche(&mut self, ctx: &egui::Context, nb: &Arc<Vec<PathBuf>>, pos: Option<usize>) {
         let c = pos.unwrap_or(0);
-        let refaire = match &self.planche {
-            Some(pl) => pl.liste.1 != nb.len() || nb.first().and_then(|p| p.parent()) != Some(pl.liste.0.as_path()) || c.abs_diff(pl.centre) > MAX_VIGNETTES / 3,
-            None => true,
-        };
-        if refaire {
-            self.planche = Some(Planche::new(nb, c, self.wake.clone()));
+        if self.planche.as_ref().is_none_or(|pl| !Arc::ptr_eq(&pl.liste, nb) || c.abs_diff(pl.centre) > MAX_VIGNETTES / 3) {
+            self.planche = Some(Planche::new(nb.clone(), c, self.planche.take(), self.wake.clone()));
         }
         if let Some(pl) = self.planche.as_mut() {
             pl.recevoir(ctx);
@@ -223,7 +232,7 @@ impl App {
                 }
             }
             View::Pdf(v) => super::ui::pdf_pages(ui, ap, v, p, false),
-            View::Docx(b) => super::ui::docx_page(ui, ap, b, p),
+            View::Docx(d) => word::page(ui, ap, d, p, &self.wake),
             View::Cbz(v) => {
                 super::ui::image_canvas(ui, ap, &mut v.img, p, None, false);
             }
@@ -410,8 +419,8 @@ impl App {
                     let fmt = v.sizes.first().map(|(w, h)| super::ui::format_papier(*w, *h)).unwrap_or_default();
                     vec![(tr!("{n} page|{n} pages", n = v.pages), fmt), ("PDF".into(), kind::human_size(size)), (date, heure)]
                 }
-                View::Docx(b) => vec![
-                    (tr!("{n} mot|{n} mots", n = docx::word_count(b)), tr!("{n} tableau|{n} tableaux", n = b.iter().filter(|x| matches!(x, Block::Table(_))).count())),
+                View::Docx(d) => vec![
+                    (tr!("{n} mot|{n} mots", n = docx::word_count(&d.blocs)), tr!("{n} tableau|{n} tableaux", n = d.blocs.iter().filter(|x| matches!(x, docx::Block::Table(_))).count())),
                     ("DOCX".into(), kind::human_size(size)),
                     (date, heure),
                 ],

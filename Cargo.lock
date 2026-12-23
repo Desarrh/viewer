@@ -1831,7 +1831,7 @@ checksum = "7a79a3332a6609480d7d0c9eab957bca6b455b91bb84e66d19f5ff66294b85b8"
 
 [[package]]
 name = "lecteur-universel"
-version = "0.16.0"
+version = "0.17.0"
 dependencies = [
  "bytemuck",
  "drag",
@@ -3251,8 +3251,8 @@ dependencies = [
 
 [[package]]
 name = "socle"
-version = "0.8.0"
-source = "git+https://github.com/Desarrh/socle?tag=v0.8.0#bfe57b5b245b7566b27d60a1159ec45945faab15"
+version = "0.8.2"
+source = "git+https://github.com/Desarrh/socle?tag=v0.8.2#33fe6331c8471db0d2bf0565184dc7c5258a302b"
 dependencies = [
  "egui",
  "image",

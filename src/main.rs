@@ -111,6 +111,8 @@ struct Runner {
     standby: bool,
     /// Fenêtre masquée après un aperçu : l'instance reste prête 10 min puis se ferme
     hidden_since: Option<Instant>,
+    /// Caché depuis un moment : la mémoire de l'image de fond a été rendue
+    fond_rendu: bool,
     proxy: winit::event_loop::EventLoopProxy<UserEvent>,
     /// Panneau multimédia de Windows, créé au premier son ou vidéo (rien à payer sinon)
     smtc: Option<smtc::Smtc>,
@@ -223,6 +225,12 @@ impl Runner {
                 gfx.window.set_fullscreen(if fs { Some(Fullscreen::Borderless(None)) } else { None });
             }
             app.fullscreen = fs;
+        }
+        if let Some(d) = app.want_dessus.take() {
+            if !discret() {
+                gfx.window.set_window_level(if d { winit::window::WindowLevel::AlwaysOnTop } else { winit::window::WindowLevel::Normal });
+            }
+            app.dessus = d;
         }
         if app.title != self.title {
             self.title = app.title.clone();
@@ -601,6 +609,7 @@ impl ApplicationHandler<UserEvent> for Runner {
                 trace("tube : fichier chargé");
                 self.first_paints = 0;
                 self.hidden_since = None;
+                self.fond_rendu = false;
                 if let Some(g) = &self.gfx {
                     if discret() {
                         // Jamais d'activation en test : la fenêtre apparaît invisible, sans voler le focus
@@ -666,12 +675,19 @@ impl ApplicationHandler<UserEvent> for Runner {
             self.save();
         }
         const RESIDENT: std::time::Duration = std::time::Duration::from_secs(600);
+        // pas tout de suite : l'aperçu se rouvre souvent dans la foulée, et le fond clignoterait
+        const FOND: std::time::Duration = std::time::Duration::from_secs(30);
         if let Some(h) = self.hidden_since {
             if h.elapsed() >= RESIDENT {
                 el.exit();
                 return;
             }
-            el.set_control_flow(ControlFlow::WaitUntil(self.next_repaint.map_or(h + RESIDENT, |n| n.min(h + RESIDENT))));
+            if !self.fond_rendu && h.elapsed() >= FOND {
+                self.fond_rendu = true;
+                self.app.iter_mut().for_each(|a| a.hab.liberer());
+            }
+            let reveil = h + if self.fond_rendu { RESIDENT } else { FOND };
+            el.set_control_flow(ControlFlow::WaitUntil(self.next_repaint.map_or(reveil, |n| n.min(reveil))));
             if self.next_repaint.is_none_or(|t| t > Instant::now()) {
                 return;
             }
@@ -768,7 +784,7 @@ fn capture_sans_fenetre(launch: Vec<PathBuf>) {
     let ms: u128 = var("LECTEUR_SHOT_MS").and_then(|v| v.parse().ok()).unwrap_or(2500);
     let Some(shot) = var("LECTEUR_SHOT") else { return };
     let mut script: Vec<(u128, String)> = var("LECTEUR_EVENTS").map(|v| v.split(';').filter_map(|e| e.split_once(':').map(|(t, c)| (t.trim().parse().unwrap_or(0), c.trim().to_string()))).collect()).unwrap_or_default();
-    media::init_main();
+    media::init_thread(); // les vidéos ont besoin de COM, que winit prépare d'habitude
     let ctx = egui::Context::default();
     let mut app = app::App::new(&ctx, app::Settings::load());
     app.open_paths(&ctx, launch);
@@ -964,8 +980,12 @@ pub fn fond_de_test(a: &mut socle::theme::Apparence) {
         }
         return;
     }
-    if std::env::var_os("LECTEUR_REGLAGES").is_some() {
-        return; // réglages d'essai : les fonds sont ceux du fichier
+    if std::env::var_os("LECTEUR_REGLAGES").is_some() && std::env::var_os("LECTEUR_FOND").is_none() {
+        // réglages d'essai : les fonds sont ceux du fichier, sauf le vrai fond d'écran
+        for f in a.fond.iter_mut().chain(a.vues.values_mut()).filter(|f| f.source == Source::FondWindows) {
+            f.source = Source::Uni;
+        }
+        return;
     }
     let windir = std::env::var_os("WINDIR").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
     let defaut = |v: &str| windir.join(r"Web\Wallpaper").join(v);
@@ -1213,7 +1233,7 @@ fn main() {
             let _ = p3.send_event(if close { UserEvent::ClosePreview } else { UserEvent::Open(paths, preview) });
         });
     }
-    let mut runner = Runner { ctx, gfx: None, app: None, settings: Some(app::Settings::load()), next_repaint: None, launch, launch_preview, standby, hidden_since: standby.then(Instant::now), proxy: proxy.clone(), smtc: None, smtc_tried: false, smtc_soon: false, confirmed: false,
+    let mut runner = Runner { ctx, gfx: None, app: None, settings: Some(app::Settings::load()), next_repaint: None, launch, launch_preview, standby, hidden_since: standby.then(Instant::now), fond_rendu: false, proxy: proxy.clone(), smtc: None, smtc_tried: false, smtc_soon: false, confirmed: false,
         title: String::new(),
         started: Instant::now(),
         script: std::env::var("LECTEUR_EVENTS")

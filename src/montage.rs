@@ -2,6 +2,7 @@
 //! réencodage (copie des échantillons compressés), réencodage H.264/AAC.
 
 use crate::media::{duration_of, pv_i64, reader};
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use windows::Win32::Media::MediaFoundation::*;
 use windows::core::*;
@@ -194,6 +195,25 @@ fn fin_reelle(r: &IMFSourceReader, t1: f64) -> f64 {
     if d > 0.0 { t1.min(d) } else { t1 }
 }
 
+/// Écriture d'un MP4, et « commencée, pas finie ». Arrêtée en route (conversion annulée, erreur),
+/// elle est finie quand même : l'encodeur de la carte graphique travaille dans ses propres
+/// fils, et celui de NVIDIA plante si on le libère avant qu'il ait rendu ses images.
+struct Ecriture(IMFSinkWriter, Cell<bool>);
+impl std::ops::Deref for Ecriture {
+    type Target = IMFSinkWriter;
+    fn deref(&self) -> &IMFSinkWriter {
+        &self.0
+    }
+}
+impl Drop for Ecriture {
+    fn drop(&mut self) {
+        if self.1.get() {
+            // pas de Flush avant : Finalize ne revient alors plus
+            let _ = unsafe { self.0.Finalize() };
+        }
+    }
+}
+
 /// Réencodage H.264 + AAC : coupe précise à l'image près, ou recompression.
 /// `max_h` = hauteur maxi (0 = native), `kbps` = débit vidéo.
 pub fn transcode(path: &str, out: &str, t0: f64, t1: f64, max_h: u32, kbps: u32, progress: &dyn Fn(f32)) -> Result<()> {
@@ -223,7 +243,7 @@ unsafe fn transcode_inner(path: &str, out: &str, t0: f64, t1: f64, max_h: u32, k
         let wa = wa.unwrap();
         wa.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, hw as u32)?;
         wa.SetUINT32(&MF_SINK_WRITER_DISABLE_THROTTLING, 1)?;
-        let w = MFCreateSinkWriterFromURL(&HSTRING::from(out), None, &wa)?;
+        let w = Ecriture(MFCreateSinkWriterFromURL(&HSTRING::from(out), None, &wa)?, Cell::new(false));
         r.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false)?;
         let mut map = HashMap::new();
         let mut video_idx = None;
@@ -299,6 +319,7 @@ unsafe fn transcode_inner(path: &str, out: &str, t0: f64, t1: f64, max_h: u32, k
             return Err(Error::from(windows::Win32::Foundation::E_FAIL));
         }
         w.BeginWriting()?;
+        w.1.set(true);
         let fin = fin_reelle(&r, t1);
         if t0 > 0.0 {
             r.SetCurrentPosition(&GUID::zeroed(), &pv_i64((t0 * 1e7) as i64))?;
@@ -335,6 +356,7 @@ unsafe fn transcode_inner(path: &str, out: &str, t0: f64, t1: f64, max_h: u32, k
                 progress(((ts as f64 / 1e7 - t0) / (fin - t0).max(0.01)).clamp(0.0, 1.0) as f32);
             }
         }
+        w.1.set(false);
         w.Finalize()?;
         Ok(())
     }

@@ -885,6 +885,17 @@ fn write_mp3_inner(p: &Pcm, out: &str, kbps: u32, progress: &dyn Fn(f32)) -> Res
 
 /// Images RGBA d'une vidéo entre t0 et t1, à `fps`, largeur `width`.
 pub fn video_frames(path: &str, t0: f64, t1: f64, fps: f64, width: u32, progress: &dyn Fn(f32)) -> Result<Vec<image::RgbaImage>> {
+    let mut v = Vec::new();
+    images_video(path, t0, t1, fps, width, &mut |img, f| {
+        v.push(img);
+        progress(f);
+        true
+    })?;
+    Ok(v)
+}
+
+/// Donne les images une par une, avec l'avancement (0..1) ; `f` rend faux pour s'arrêter.
+pub fn images_video(path: &str, t0: f64, t1: f64, fps: f64, width: u32, f: &mut dyn FnMut(image::RgbaImage, f32) -> bool) -> Result<()> {
     unsafe {
         let r = reader(path, true)?;
         let v = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
@@ -904,7 +915,6 @@ pub fn video_frames(path: &str, t0: f64, t1: f64, fps: f64, width: u32, progress
             r.SetCurrentPosition(&GUID::zeroed(), &pv_i64((t0 * 1e7) as i64))?;
         }
         let mut next = t0;
-        let mut frames = Vec::new();
         // `width` = plus grand côté voulu (0 = taille native)
         let sc = if width == 0 { 1.0 } else { (width as f64 / fw.max(fh) as f64).min(1.0) };
         let width = ((fw as f64 * sc) as u32).max(2);
@@ -954,10 +964,12 @@ pub fn video_frames(path: &str, t0: f64, t1: f64, fps: f64, width: u32, progress
                 }
                 buf.Unlock()?;
             }
-            frames.push(image::imageops::resize(&img, width, h, image::imageops::FilterType::Triangle));
-            progress(((t - t0) / (t1 - t0)).clamp(0.0, 1.0) as f32);
+            let img = if (fw, fh) == (width, h) { img } else { image::imageops::resize(&img, width, h, image::imageops::FilterType::Triangle) };
+            if !f(img, ((t - t0) / (t1 - t0)).clamp(0.0, 1.0) as f32) {
+                break;
+            }
         }
-        Ok(frames)
+        Ok(())
     }
 }
 

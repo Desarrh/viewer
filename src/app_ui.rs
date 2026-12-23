@@ -143,8 +143,18 @@ pub(super) fn date_heure(t: Option<std::time::SystemTime>) -> Option<(String, St
         FileTimeToSystemTime(&ft, &mut utc).ok()?;
         SystemTimeToTzSpecificLocalTime(None, &utc, &mut loc).ok()?;
     }
-    let date = if socle::i18n::current() == "fr" { format!("{:02}/{:02}/{}", loc.wDay, loc.wMonth, loc.wYear) } else { format!("{:02}/{:02}/{}", loc.wMonth, loc.wDay, loc.wYear) };
-    Some((date, format!("{:02}:{:02}", loc.wHour, loc.wMinute)))
+    Some((jour(loc.wYear, loc.wMonth, loc.wDay), format!("{:02}:{:02}", loc.wHour, loc.wMinute)))
+}
+
+fn jour(a: u16, m: u16, j: u16) -> String {
+    if socle::i18n::current() == "fr" { format!("{j:02}/{m:02}/{a}") } else { format!("{m:02}/{j:02}/{a}") }
+}
+
+/// Date de prise de vue : « 2026:06:14 18:42:10 » → « 14/06/2026 18:42 » ; rien si ce n'en est pas une.
+pub(super) fn date_exif(s: &str) -> Option<String> {
+    let n: Vec<u16> = s.split([':', ' ']).map(|x| x.trim().parse().ok()).collect::<Option<_>>()?;
+    let [a, m, j, h, min, ..] = n[..] else { return None };
+    (a > 0 && (1..=12).contains(&m) && (1..=31).contains(&j)).then(|| format!("{} {h:02}:{min:02}", jour(a, m, j)))
 }
 
 /// Pas de la règle des temps (secondes) pour ~15 graduations, et étiquette toutes les 3.
@@ -194,6 +204,13 @@ impl La {
     pub fn y(&self, v: f32) -> f32 {
         self.ec.top() + v * self.sy
     }
+}
+
+/// Récents de l'accueil : ceux qui existent encore (réponses des fils).
+pub(super) struct Accueil {
+    pour: Vec<String>,
+    la: Vec<bool>,
+    rx: Receiver<usize>,
 }
 
 /// Ce que l'interface demande ; exécuté après le dessin (pas d'emprunt croisé).
@@ -272,6 +289,7 @@ impl App {
             self.s.apparence = Some(self.hab.apparence.clone());
         }
         self.pal = *self.hab.palette();
+        ctx.data_mut(|d| d.insert_temp(egui::Id::unique("molette-zoom"), self.s.molette_zoom));
         if self.maj.debut(&ctx) {
             self.s.maj = self.maj.reglages.clone();
         }
@@ -295,8 +313,10 @@ impl App {
         let mut acts = Vec::new();
         egui::CentralPanel::default().frame(Frame::NONE).show(ui, |ui| {
             if self.tabs.is_empty() {
-                self.draw_home(ui, &mut acts);
-            } else if self.table {
+                return self.draw_home(ui, &mut acts);
+            }
+            self.accueil = None;
+            if self.table {
                 self.draw_b(ui, &mut acts);
             } else {
                 self.draw_a(ui, &mut acts);
@@ -317,6 +337,10 @@ impl App {
         self.draw_dialogues(&ctx);
         self.draw_renommer(&ctx);
         self.run_acts(&ctx, acts);
+        self.charger_images();
+        if let Some(View::Pdf(v)) = self.tabs.get_mut(self.active).map(|t| &mut t.view) {
+            v.envoyer();
+        }
         if self.dessins == 0 {
             // liste du dossier et police d'affiche à l'image suivante
             ctx.request_repaint();
@@ -547,7 +571,17 @@ impl App {
                 lab += &format!("  +{}", self.jobs.len() - 1);
             }
             let r = painter.text(pos2(ec.center().x, ec.top() + haut), Align2::CENTER_TOP, lab, mono(12.0), p.text);
-            self.occl.push(bar.union(r.expand(4.0)));
+            // croix : arrête la conversion et efface le fichier incomplet
+            let a = (self.jobs[0].apres == Apres::Sortie).then(|| {
+                egui::Area::new(egui::Id::unique("arreter")).order(egui::Order::Foreground).fixed_pos(pos2(r.right() + 6.0, r.center().y - 11.0)).show(ctx, |ui| {
+                    let (rx, _) = ui.allocate_exact_size(vec2(22.0, 22.0), Sense::hover());
+                    btn(ui, "arreter", rx, Genre::Icone, false, false, "", Some(Icon::Close), tr!("Arrêter"), &p).clicked()
+                })
+            });
+            if a.as_ref().is_some_and(|a| a.inner) {
+                self.arreter_conversions();
+            }
+            self.occl.push(bar.union(r.expand(4.0)).union(a.map_or(Rect::NOTHING, |a| a.response.rect)));
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
             return;
         }
@@ -606,6 +640,7 @@ impl App {
                         ui.label(tr!(socle::i18n::txt::LANGUE));
                         socle::i18n::setting(ui, &mut self.s.langue);
                     });
+                    ui.checkbox(&mut self.s.molette_zoom, tr!("Zoomer les images avec la molette seule"));
                     ui.horizontal(|ui| {
                         if ui.button(tr!("Ajouter à « Ouvrir avec »")).on_hover_text(tr!("Clic droit sur un fichier › Ouvrir avec › Viewer")).clicked() {
                             openwith = true;
@@ -648,12 +683,36 @@ impl App {
     // Accueil
     // -----------------------------------------------------------------------------------------
 
+    /// Récents encore présents. L'existence se vérifie dans des fils, une fois par affichage de
+    /// l'accueil : un disque réseau éteint ne fige rien et ne retient pas les autres.
+    fn recents_presents(&mut self) -> Vec<PathBuf> {
+        if self.accueil.as_ref().is_none_or(|a| a.pour != self.s.recents) {
+            let pour = self.s.recents.clone();
+            let (tx, rx) = std::sync::mpsc::channel();
+            for (i, p) in pour.iter().cloned().enumerate() {
+                let (tx, wake) = (tx.clone(), self.wake.clone());
+                std::thread::spawn(move || {
+                    if Path::new(&p).exists() {
+                        let _ = tx.send(i);
+                        wake();
+                    }
+                });
+            }
+            self.accueil = Some(Accueil { la: vec![false; pour.len()], pour, rx });
+        }
+        let Some(a) = self.accueil.as_mut() else { return Vec::new() };
+        while let Ok(i) = a.rx.try_recv() {
+            a.la[i] = true;
+        }
+        a.pour.iter().zip(&a.la).filter(|x| *x.1).map(|x| PathBuf::from(x.0)).collect()
+    }
+
     fn draw_home(&mut self, ui: &mut Ui, acts: &mut Vec<Act>) {
         let p = self.pal;
         let inv = self.hab.verre_invisible() && self.hab.avec_image();
         let la = La::new(ui.max_rect());
         self.icones_haut(ui, &la, inv, acts, false);
-        let recents: Vec<PathBuf> = self.s.recents.iter().map(PathBuf::from).filter(|p| p.exists()).take(((la.ec.height() - 330.0 * la.sy) / 38.0).clamp(3.0, 10.0) as usize).collect();
+        let recents: Vec<PathBuf> = self.recents_presents().into_iter().take(((la.ec.height() - 330.0 * la.sy) / 38.0).clamp(3.0, 10.0) as usize).collect();
         let mut zone = texte(ui, pos2(la.x0, la.y(46.0)), Align2::LEFT_TOP, "Viewer", fb(13.0), p.muted);
         let titre = if recents.is_empty() { tr!("Ouvrir un fichier") } else { tr!("Récents") };
         let t = texte(ui, pos2(la.x0 - 3.0, la.y(62.0)), Align2::LEFT_TOP, titre, fd(66.0 * la.k), p.text);
@@ -1105,16 +1164,32 @@ pub(super) fn image_canvas(ui: &mut Ui, area: Rect, v: &mut ImgV, p: &Palette, r
     let (iw, ih) = (v.dims().0 as f32, v.dims().1 as f32);
     let ppp = ui.ctx().pixels_per_point();
     let fit = (area.width() / iw).min(area.height() / ih).min(2.0 / ppp).max(0.01);
-    let scroll = ui.input(|i| if i.modifiers.ctrl { i.smooth_scroll_delta.y } else { 0.0 });
-    if scroll != 0.0 && ui.rect_contains_pointer(area) {
-        v.zoom = Some((v.zoom.unwrap_or(fit) * (1.0 + scroll * 0.002)).clamp(0.02, 16.0));
+    // la molette seule zoome si on l'a choisi (déjà prise ici : la zone ne défile pas)
+    let seule = ui.data(|d| d.get_temp::<bool>(egui::Id::unique("molette-zoom"))).unwrap_or(false);
+    let souris = ui.input(|i| i.pointer.hover_pos()).filter(|q| area.contains(*q));
+    let scroll = if souris.is_some() { ui.input_mut(|i| if i.modifiers.ctrl || seule { std::mem::take(&mut i.smooth_scroll_delta.y) } else { 0.0 }) } else { 0.0 };
+    if scroll != 0.0 {
+        v.zoom = Some((v.zoom.unwrap_or(fit) * (scroll * 0.004).exp()).clamp(0.02, 16.0));
     }
     let scale = v.zoom.unwrap_or(fit);
-    v.echelle = scale;
     let size = vec2(iw * scale, ih * scale);
+    // l'échelle change : le point sous la souris (molette, double-clic) ou le centre reste en place
+    let avant = v.geste.0;
+    let ancre = if scroll != 0.0 || v.ancrer { souris.unwrap_or(area.center()) } else { area.center() };
+    v.ancrer = false;
+    let decalage = (avant.is_positive() && (scale - v.echelle).abs() > 1e-6).then(|| {
+        let q = (ancre - avant.min) / avant.size(); // 0..1 dans l'image
+        let marge = (area.size() - size).max(Vec2::ZERO) / 2.0;
+        (marge + q * size - (ancre - area.min)).clamp(Vec2::ZERO, (size - area.size()).max(Vec2::ZERO))
+    });
+    v.echelle = scale;
     let mut out = None;
     ui.scope_builder(UiBuilder::new().max_rect(area), |ui| {
-        egui::ScrollArea::both().id_salt("image").auto_shrink([false, false]).show(ui, |ui| {
+        let mut defile = egui::ScrollArea::both().id_salt("image").auto_shrink([false, false]);
+        if let Some(d) = decalage {
+            defile = defile.scroll_offset(d);
+        }
+        defile.show(ui, |ui| {
             let canvas = vec2(size.x.max(area.width()), size.y.max(area.height()));
             let (rect, resp) = ui.allocate_exact_size(canvas, Sense::click_and_drag());
             let img_rect = Rect::from_center_size(rect.center(), size);
@@ -1138,10 +1213,10 @@ pub(super) fn image_canvas(ui: &mut Ui, area: Rect, v: &mut ImgV, p: &Palette, r
                 }
             }
             painter.image(tex_id, img_rect, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+            if v.geste.0 != img_rect {
+                v.geste = (img_rect, Instant::now());
+            }
             if !animated {
-                if v.geste.0 != img_rect {
-                    v.geste = (img_rect, Instant::now());
-                }
                 let mut net = v.net.take();
                 super::comparer::dessiner_net(ui, &painter, v, &mut net, v.geste.1, img_rect, img_rect.intersect(ui.clip_rect()));
                 v.net = net;
@@ -1152,6 +1227,7 @@ pub(super) fn image_canvas(ui: &mut Ui, area: Rect, v: &mut ImgV, p: &Palette, r
             } else {
                 if resp.double_clicked() {
                     v.zoom = if v.zoom.is_some() { None } else { Some(1.0 / ppp) };
+                    v.ancrer = true;
                 }
                 if resp.dragged() {
                     ui.scroll_with_delta(resp.drag_delta());
@@ -1355,19 +1431,20 @@ pub(super) fn pdf_pages(ui: &mut Ui, area: Rect, v: &mut PdfV, p: &Palette, plei
     let scroll_to = v.scroll_to.take();
     ui.scope_builder(UiBuilder::new().max_rect(area), |ui| {
         egui::ScrollArea::both().id_salt("pdf").auto_shrink([false, false]).scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded).show(ui, |ui| {
+            defiler(ui, area.height());
             ui.vertical_centered(|ui| {
-                let hauteur = |i: u32| v.sizes.get(i as usize).map_or(w * 1.294, |(pw, ph)| w * ph / pw);
+                let hauteur = |v: &PdfV, i: u32| v.sizes.get(i as usize).map_or(w * 1.294, |(pw, ph)| w * ph / pw);
                 let mut ligne = Rect::NOTHING;
                 for i in 0..v.pages {
                     let (a, b) = v.ligne(i);
                     if i == a {
                         let n = (b - a + 1) as f32;
-                        (ligne, _) = ui.allocate_exact_size(vec2(w * n + ENTRE * (n - 1.0), hauteur(a).max(hauteur(b))), Sense::hover());
+                        (ligne, _) = ui.allocate_exact_size(vec2(w * n + ENTRE * (n - 1.0), hauteur(v, a).max(hauteur(v, b))), Sense::hover());
                         if scroll_to.is_some_and(|s| (a..=b).contains(&s)) {
                             ui.scroll_to_rect(ligne, Some(Align::TOP));
                         }
                     }
-                    let rect = Rect::from_min_size(ligne.min + vec2((i - a) as f32 * (w + ENTRE), 0.0), vec2(w, hauteur(i)));
+                    let rect = Rect::from_min_size(ligne.min + vec2((i - a) as f32 * (w + ENTRE), 0.0), vec2(w, hauteur(v, i)));
                     if ui.is_rect_visible(rect) {
                         if first_visible.is_none() && rect.bottom() > area.top() + area.height() * 0.4 {
                             first_visible = Some(i);
@@ -1377,17 +1454,13 @@ pub(super) fn pdf_pages(ui: &mut Ui, area: Rect, v: &mut PdfV, p: &Palette, plei
                         match v.tex.get(&i) {
                             Some((tw, tex)) => {
                                 ui.painter().image(tex.id(), rect, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
-                                if *tw < want && !v.pending.contains(&(i, want)) {
-                                    v.pending.insert((i, want));
-                                    let _ = v.w.req.send((i, want));
+                                if *tw < want {
+                                    v.demander(i, want);
                                 }
                             }
                             None => {
                                 ui.painter().text(rect.center(), Align2::CENTER_CENTER, tr!("page {p}", p = i + 1), f(14.0), Color32::GRAY);
-                                if !v.pending.contains(&(i, want)) {
-                                    v.pending.insert((i, want));
-                                    let _ = v.w.req.send((i, want));
-                                }
+                                v.demander(i, want);
                             }
                         }
                     }
@@ -1401,105 +1474,6 @@ pub(super) fn pdf_pages(ui: &mut Ui, area: Rect, v: &mut PdfV, p: &Palette, plei
     if let Some(i) = first_visible {
         v.page = i;
     }
-}
-
-/// Document Word dans `area` : une page blanche qui défile (titres, gras, listes, tableaux,
-/// images).
-pub(super) fn docx_page(ui: &mut Ui, area: Rect, blocks: &[Block], p: &Palette) {
-    let paper = Color32::from_rgb(0xFB, 0xFA, 0xF7);
-    let ink = Color32::from_rgb(0x1B, 0x24, 0x33);
-    let _ = p;
-    ui.scope_builder(UiBuilder::new().max_rect(area), |ui| {
-        egui::ScrollArea::vertical().id_salt("docx").auto_shrink([false, false]).show(ui, |ui| {
-            ui.vertical_centered(|ui| {
-                let w = (ui.available_width() - 16.0).clamp(300.0, 780.0);
-                let m = if w < 520.0 { 24 } else { 56 };
-                Frame::new().fill(paper).corner_radius(cr(2.0)).inner_margin(Margin::symmetric(m, 48)).show(ui, |ui| {
-                    // la page est toujours claire : les bandes des tableaux aussi, même en thème sombre
-                    ui.visuals_mut().faint_bg_color = Color32::from_rgb(0xEF, 0xEC, 0xE4);
-                    ui.set_width(w - 2.0 * m as f32);
-                    ui.with_layout(Layout::top_down(Align::Min), |ui| {
-                        for b in blocks {
-                            match b {
-                                Block::Para { level, list, runs } => {
-                                    let size = match level {
-                                        1 => 28.0,
-                                        2 => 22.0,
-                                        3 => 18.0,
-                                        4 => 16.0,
-                                        _ => 15.0,
-                                    };
-                                    let mut job = LayoutJob::default();
-                                    job.wrap.max_width = ui.available_width();
-                                    if *list {
-                                        job.append("•  ", 0.0, TextFormat::simple(f(size), ink));
-                                    }
-                                    for r in runs {
-                                        let fam = if r.bold || *level > 0 { theme::bold() } else { FontFamily::Proportional };
-                                        let mut tf = TextFormat::simple(FontId::new(size, fam), ink);
-                                        tf.italics = r.italic;
-                                        job.append(&r.text, 0.0, tf);
-                                    }
-                                    if runs.is_empty() {
-                                        ui.add_space(8.0);
-                                    } else {
-                                        if *level > 0 {
-                                            ui.add_space(10.0);
-                                        }
-                                        ui.label(job);
-                                        ui.add_space(6.0);
-                                    }
-                                }
-                                Block::Image(bytes) => {
-                                    let key = egui::Id::unique(("docx_img", std::sync::Arc::as_ptr(bytes) as usize));
-                                    let tex: Option<Option<TextureHandle>> = ui.ctx().data(|d| d.get_temp(key));
-                                    let tex = match tex {
-                                        Some(t) => t,
-                                        None => {
-                                            let t = image::load_from_memory(bytes).ok().map(|i| {
-                                                let i = i.to_rgba8();
-                                                let ci = ColorImage::from_rgba_unmultiplied([i.width() as usize, i.height() as usize], i.as_raw());
-                                                ui.ctx().load_texture("docx_img", ci, TextureOptions::LINEAR)
-                                            });
-                                            ui.ctx().data_mut(|d| d.insert_temp(key, t.clone()));
-                                            t
-                                        }
-                                    };
-                                    match tex {
-                                        Some(t) => {
-                                            let s = t.size_vec2();
-                                            let w = s.x.min(ui.available_width());
-                                            let (r, _) = ui.allocate_exact_size(vec2(w, s.y * w / s.x), Sense::hover());
-                                            ui.painter().image(t.id(), r, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
-                                            ui.add_space(8.0);
-                                        }
-                                        None => {
-                                            ui.label(RichText::new(tr!("[image non lisible]")).italics().color(Color32::GRAY));
-                                        }
-                                    }
-                                }
-                                Block::Table(rows) => {
-                                    ui.add_space(6.0);
-                                    let cols = rows.iter().map(|r| r.len()).max().unwrap_or(1);
-                                    egui::Grid::new(ui.next_auto_id()).striped(true).num_columns(cols).spacing(vec2(14.0, 6.0)).show(ui, |ui| {
-                                        for (i, row) in rows.iter().enumerate() {
-                                            for c in row {
-                                                let t = RichText::new(c).color(ink).size(13.5);
-                                                ui.label(if i == 0 { t.strong() } else { t });
-                                            }
-                                            ui.end_row();
-                                        }
-                                    });
-                                    ui.add_space(10.0);
-                                }
-                            }
-                        }
-                    });
-                });
-                ui.add_space(16.0);
-            });
-        });
-    });
 }
 
 /// L1 : barre « chercher une phrase » posée en haut de la vidéo. Entrée = réplique suivante,

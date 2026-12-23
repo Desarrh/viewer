@@ -250,16 +250,7 @@ pub fn run(src: &Source, t: Target, o: &Opts, progress: &dyn Fn(f32)) -> Result<
         Hub::Raster => {
             if src.kind == Kind::Pdf {
                 return produire(&dir, &format!("{stem}-pages"), "", |folder| {
-                    let doc_pages = crate::pdf::export_pngs(&path, folder, o.pdf_width, progress)?;
-                    if t != Target::Png {
-                        for i in 1..=doc_pages {
-                            let p = folder.join(format!("page-{i:03}.png"));
-                            let img = image::open(&p).map_err(|e| e.to_string())?.to_rgba8();
-                            save_raster(&img, &p.with_extension(t.ext()), t, o)?;
-                            let _ = std::fs::remove_file(&p);
-                        }
-                    }
-                    Ok(())
+                    crate::pdf::exporter(&path, folder, o.pdf_width, t.ext(), &|img, p| save_raster(img, p, t, o), progress)
                 })
                 .map(|p| vec![p]);
             }
@@ -322,11 +313,28 @@ pub fn run(src: &Source, t: Target, o: &Opts, progress: &dyn Fn(f32)) -> Result<
         }
         Hub::Frames => {
             let (t0, t1) = src.range.unwrap_or((src.at, (src.at + 5.0).min(src.duration.max(src.at + 0.1))));
-            let frames = crate::media::video_frames(&path, t0, t1, o.gif_fps, o.gif_width, &|f| progress(f * 0.6)).map_err(|e| message(&e))?;
-            if frames.is_empty() {
-                return Err(tr!("aucune image dans la plage").into());
-            }
-            out(&|p| write_gif(p, &frames, o.gif_fps, &|f| progress(0.6 + 0.4 * f)))
+            out(&|p| {
+                // chaque image est écrite dès qu'elle est décodée : une seule en mémoire
+                let (mut gif, mut echec) = (None, None);
+                crate::media::images_video(&path, t0, t1, o.gif_fps, o.gif_width, &mut |img, f| {
+                    let r = (|| {
+                        let g = match &mut gif {
+                            Some(g) => g,
+                            None => gif.insert(EcritGif::new(p, img.dimensions(), gif::Repeat::Infinite, false)?),
+                        };
+                        g.ajouter(img, (100.0 / o.gif_fps).round() as u16)
+                    })();
+                    progress(f);
+                    echec = r.err();
+                    echec.is_none()
+                })
+                .map_err(|e| message(&e))?;
+                match echec {
+                    Some(e) => Err(e),
+                    None if gif.is_none() => Err(tr!("aucune image dans la plage").into()),
+                    None => Ok(()),
+                }
+            })
         }
         Hub::Stream => {
             let (t0, t1) = src.range.unwrap_or((0.0, 1e9)); // sans plage : jusqu'à la fin du fichier
@@ -423,6 +431,7 @@ impl EcritGif {
     }
 }
 
+#[cfg(any(test, feature = "dev"))] // jeux d'essai
 pub fn write_gif(p: &Path, frames: &[image::RgbaImage], fps: f64, progress: &dyn Fn(f32)) -> Result<(), String> {
     let Some(first) = frames.first() else { return Err(tr!("aucune image").into()) };
     let mut g = EcritGif::new(p, first.dimensions(), gif::Repeat::Infinite, false)?;

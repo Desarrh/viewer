@@ -4,11 +4,11 @@
 use socle::tr;
 use crate::icons::{self, Icon, Look};
 use crate::theme::Palette;
-use egui::text::{CCursor, CCursorRange, LayoutJob};
+use egui::text::{CCursor, CCursorRange, Galley, LayoutJob};
 use egui::{Align, Color32, CornerRadius, FontId, Frame, Key, Margin, Modifiers, Rect, RichText, Stroke, Ui, pos2, vec2};
 
 use socle::autocomplete::{Autocomplete, History};
-use std::sync::mpsc::Receiver;
+use std::sync::{Arc, mpsc::Receiver};
 
 /// Autocomplétion d'un champ de recherche (socle) : les mots du document, indexés dans un fil
 /// à l'ouverture de la recherche, plus les recherches récentes (communes à tous les fichiers).
@@ -102,6 +102,26 @@ pub struct EditState {
     jump: Option<(usize, usize)>,
     /// Autocomplétion du champ « Rechercher »
     sac: SearchAc,
+    /// Mise en page et résultats de la recherche, gardés tant que le texte ne change pas
+    mise: Option<Mise>,
+    trouves: Option<Trouves>,
+}
+
+/// Texte mis en page. Sans elle, un fichier de plusieurs Mo est recopié et relu à chaque image.
+struct Mise {
+    cle: (f32, f32, bool, Color32, Color32),
+    /// Petite mise en page du cache d'egui : refaite, elle dit que les dessins des lettres ont bougé
+    temoin: Arc<Galley>,
+    galley: Arc<Galley>,
+    lignes: usize,
+}
+
+/// Résultats de `find` dans le texte de `de`.
+struct Trouves {
+    de: Arc<Galley>,
+    find: String,
+    case: bool,
+    hits: Arc<Vec<(usize, usize)>>,
 }
 
 impl EditState {
@@ -321,7 +341,25 @@ pub fn show(ui: &mut Ui, text: &mut String, lang: &str, wrap: &mut bool, st: &mu
         st.find_open = false;
         st.goto_open = false;
     }
-    let hits = if st.find_open { find_all(text, &st.find, st.case) } else { Vec::new() };
+    // le texte est-il celui de la dernière mise en page ?
+    let inchange = st.mise.as_ref().is_some_and(|m| m.galley.text() == text.as_str());
+    let lignes = match &st.mise {
+        Some(m) if inchange => m.lignes,
+        _ => text.matches('\n').count() + 1,
+    };
+    if !st.find_open || !inchange {
+        st.trouves = None;
+    }
+    let deja = st.trouves.as_ref().filter(|t| t.find == st.find && t.case == st.case && st.mise.as_ref().is_some_and(|m| Arc::ptr_eq(&m.galley, &t.de)));
+    let hits = match deja {
+        Some(t) => t.hits.clone(),
+        None if st.find_open => {
+            let hits = Arc::new(find_all(text, &st.find, st.case));
+            st.trouves = st.mise.as_ref().filter(|_| inchange).map(|m| Trouves { de: m.galley.clone(), find: st.find.clone(), case: st.case, hits: hits.clone() });
+            hits
+        }
+        None => Arc::default(),
+    };
     if st.hit >= hits.len() {
         st.hit = 0;
     }
@@ -426,7 +464,14 @@ pub fn show(ui: &mut Ui, text: &mut String, lang: &str, wrap: &mut bool, st: &mu
     let (clair, fond) = (!p.dark, if st.fond.a() == 255 { st.fond } else { p.code });
     let wrap_on = *wrap;
     let big = text.len() > 400_000;
+    let temoin = ui.painter().layout_no_wrap("0123456789".into(), FontId::monospace(13.5), Color32::WHITE);
+    let mut mise = st.mise.take().filter(|m| Arc::ptr_eq(&m.temoin, &temoin));
     let mut layouter = |ui: &Ui, buf: &dyn egui::TextBuffer, wrap_w: f32| {
+        let cle = (if wrap_on { wrap_w } else { f32::INFINITY }, ui.ctx().pixels_per_point(), clair, fond, ui.visuals().text_color());
+        if let Some(m) = mise.as_ref().filter(|m| m.cle == cle && m.galley.text() == buf.as_str()) {
+            return m.galley.clone();
+        }
+        mise = None; // libère l'ancienne avant de faire la nouvelle
         let mut job = if big {
             LayoutJob::simple(buf.as_str().to_owned(), FontId::monospace(13.5), ui.visuals().text_color(), f32::INFINITY)
         } else {
@@ -439,7 +484,10 @@ pub fn show(ui: &mut Ui, text: &mut String, lang: &str, wrap: &mut bool, st: &mu
             }
         }
         job.wrap.max_width = if wrap_on { wrap_w } else { f32::INFINITY };
-        ui.painter().layout_job(job)
+        let galley = ui.painter().layout_job(job);
+        let lignes = galley.rows.iter().filter(|r| r.ends_with_newline).count() + 1;
+        mise = Some(Mise { cle, temoin: temoin.clone(), galley: galley.clone(), lignes });
+        galley
     };
     // Sélection demandée (recherche / aller à la ligne)
     let jump = st.jump.take();
@@ -448,11 +496,12 @@ pub fn show(ui: &mut Ui, text: &mut String, lang: &str, wrap: &mut bool, st: &mu
         s.cursor.set_char_range(Some(CCursorRange::two(CCursor::new(a), CCursor::new(b))));
         s.store(ui.ctx(), id);
     }
-    let lines = text.lines().count().max(1) + usize::from(text.ends_with('\n'));
-    let digits = lines.to_string().len().max(3);
+    let digits = lignes.to_string().len().max(3);
     let col_w = digits as f32 * 8.2 + 18.0;
     Frame::new().fill(p.code).inner_margin(Margin { left: 0, right: 0, top: 6, bottom: 0 }).show(ui, |ui| {
+        let ecran = ui.available_height();
         egui::ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
+            crate::app::defiler(ui, ecran);
             ui.horizontal_top(|ui| {
                 ui.add_space(col_w);
                 let out = egui::TextEdit::multiline(text)
@@ -479,39 +528,41 @@ pub fn show(ui: &mut Ui, text: &mut String, lang: &str, wrap: &mut bool, st: &mu
                     let row = Rect::from_min_max(pos2(clip.left(), gp.y + r.top()), pos2(clip.right(), gp.y + r.bottom()));
                     painter.rect_filled(row, CornerRadius::ZERO, p.accent.gamma_multiply(0.07));
                 }
+                // Seules les lignes à l'écran sont parcourues
+                let a = galley.rows.partition_point(|r| gp.y + r.rect().bottom() < clip.top());
+                let b = galley.rows.partition_point(|r| gp.y + r.rect().top() <= clip.bottom());
                 // Occurrences de la recherche
-                for (i, (a, b)) in hits.iter().enumerate() {
-                    let ra = galley.pos_from_cursor(CCursor::new(*a));
-                    let rb = galley.pos_from_cursor(CCursor::new(*b));
-                    let y = gp.y + ra.top();
-                    if y > clip.bottom() || y + ra.height() < clip.top() {
-                        continue;
+                if !hits.is_empty() {
+                    let mut debut: usize = galley.rows[..a].iter().map(|r| usize::from(r.char_count_including_newline())).sum();
+                    for row in &galley.rows[a..b] {
+                        let n: usize = row.char_count_excluding_newline().into();
+                        let premier = hits.partition_point(|h| h.1 <= debut);
+                        for (i, h) in hits.iter().enumerate().skip(premier).take_while(|(_, h)| h.0 < debut + n.max(1)) {
+                            let x = |c: usize| gp.x + row.pos.x + row.x_offset((c.clamp(debut, debut + n) - debut).into());
+                            let r = Rect::from_min_max(pos2(x(h.0), gp.y + row.rect().top()), pos2(x(h.1), gp.y + row.rect().bottom()));
+                            let c = Color32::from_rgba_unmultiplied(242, 184, 75, if i == st.hit { 130 } else { 55 });
+                            painter.rect_filled(r.expand(1.0), CornerRadius::same(2), c);
+                        }
+                        debut += usize::from(row.char_count_including_newline());
                     }
-                    let r = if (ra.top() - rb.top()).abs() < 1.0 { Rect::from_min_max(gp + ra.min.to_vec2(), gp + vec2(rb.max.x, ra.max.y)) } else { Rect::from_min_size(gp + ra.min.to_vec2(), vec2(30.0, ra.height())) };
-                    let c = if i == st.hit { Color32::from_rgba_unmultiplied(242, 184, 75, 130) } else { Color32::from_rgba_unmultiplied(242, 184, 75, 55) };
-                    painter.rect_filled(r.expand(1.0), CornerRadius::same(2), c);
                 }
                 // Numéros de ligne alignés sur les lignes affichées (justes même avec retour à la ligne)
-                let mut line = 1usize;
+                let mut line = 1 + galley.rows[..a].iter().filter(|r| r.ends_with_newline).count();
                 let font = FontId::monospace(13.5);
                 let cur_row_y = out.cursor_range.map(|cr| galley.pos_from_cursor(cr.primary).top());
-                for (i, row) in galley.rows.iter().enumerate() {
-                    let starts = i == 0 || galley.rows[i - 1].ends_with_newline;
-                    if starts {
+                for (i, row) in galley.rows.iter().enumerate().take(b).skip(a) {
+                    if i == 0 || galley.rows[i - 1].ends_with_newline {
                         let rr = row.rect();
-                        let y = gp.y + rr.top();
-                        if y + rr.height() >= clip.top() && y <= clip.bottom() {
-                            let active = cur_row_y.is_some_and(|cy| (cy - rr.top()).abs() < 1.0);
-                            painter.text(
-                                pos2(gp.x - 12.0, y),
-                                egui::Align2::RIGHT_TOP,
-                                line.to_string(),
-                                font.clone(),
-                                if active { p.text } else if clair { assombrir(p.muted, fond) } else { p.muted.gamma_multiply(0.6) },
-                            );
-                        }
-                        line += 1;
+                        let active = cur_row_y.is_some_and(|cy| (cy - rr.top()).abs() < 1.0);
+                        painter.text(
+                            pos2(gp.x - 12.0, gp.y + rr.top()),
+                            egui::Align2::RIGHT_TOP,
+                            line.to_string(),
+                            font.clone(),
+                            if active { p.text } else if clair { assombrir(p.muted, fond) } else { p.muted.gamma_multiply(0.6) },
+                        );
                     }
+                    line += usize::from(row.ends_with_newline);
                 }
                 if jump.is_some() {
                     if let Some(cr) = out.cursor_range {
@@ -525,6 +576,7 @@ pub fn show(ui: &mut Ui, text: &mut String, lang: &str, wrap: &mut bool, st: &mu
             });
         });
     });
+    st.mise = mise;
 }
 
 /// Bascule Lecture / Édition d'un fichier Markdown.

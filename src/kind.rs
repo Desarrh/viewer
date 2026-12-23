@@ -153,7 +153,7 @@ mod tests {
         for f in ["a.md", "b.html", "c.htm", "d.txt"] {
             std::fs::write(d.join(f), "x").unwrap();
         }
-        let n: Vec<String> = neighbours(&d.join("a.md")).iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect();
+        let n: Vec<String> = neighbours(&d).iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect();
         assert_eq!(n, ["a.md", "d.txt"]);
         let _ = std::fs::remove_dir_all(&d);
     }
@@ -202,11 +202,12 @@ fn est_provisoire(p: &Path) -> bool {
     p.file_stem().is_some_and(|s| s.to_string_lossy().ends_with(".viewer-tmp"))
 }
 
-/// Fichiers voisins pris en charge dans le même dossier (tri par nom).
-pub fn neighbours(p: &Path) -> Vec<std::path::PathBuf> {
-    let Some(dir) = p.parent() else { return vec![] };
+/// Fichiers pris en charge dans un dossier (tri par nom).
+pub fn neighbours(dir: &Path) -> Vec<std::path::PathBuf> {
+    // le dossier donne déjà le type : une question au disque seulement pour un lien
+    let fichier = |e: &std::fs::DirEntry| e.file_type().is_ok_and(|t| t.is_file() || t.is_symlink() && e.path().is_file());
     let mut v: Vec<_> = std::fs::read_dir(dir)
-        .map(|rd| rd.flatten().map(|e| e.path()).filter(|q| q.is_file() && par_defaut(q) && !est_provisoire(q)).collect())
+        .map(|rd| rd.flatten().filter(fichier).map(|e| e.path()).filter(|q| par_defaut(q) && !est_provisoire(q)).collect())
         .unwrap_or_default();
     v.sort_by_cached_key(|q| cle_naturelle(&q.file_name().unwrap_or_default().to_string_lossy()));
     v

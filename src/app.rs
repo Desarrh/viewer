@@ -1,5 +1,5 @@
 use crate::convert::{self, Opts, Source, Target};
-use crate::docx::{self, Block};
+use crate::docx;
 use crate::kind::{self, Kind, hms};
 use crate::media::Player;
 use crate::pdf::{self, PdfWorker};
@@ -22,6 +22,8 @@ mod fichiers;
 mod sobre;
 #[path = "app_b.rs"]
 mod table;
+#[path = "word.rs"]
+mod word;
 #[cfg(test)]
 #[path = "essais.rs"]
 mod essais;
@@ -82,6 +84,9 @@ pub struct Settings {
     pub pdf_double: bool,
     #[serde(skip_serializing_if = "nul")]
     pub pdf_teinte: u8,
+    /// Images : la molette seule zoome (sinon, avec Ctrl)
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub molette_zoom: bool,
     /// Volet de droite ouvert, et son onglet pour chaque type de fichier
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub volet: bool,
@@ -90,20 +95,21 @@ pub struct Settings {
 }
 
 /// Raccourcis réglables du lecteur (Réglages › Raccourcis) : (identifiant, nom, défaut).
-/// Les touches de structure restent fixes : flèches, Début, PgPréc / PgSuiv, Échap, Entrée,
+/// Les touches de structure restent fixes : flèches, Début, Fin, PgPréc / PgSuiv, Échap, Entrée,
 /// Ctrl+Tab, Ctrl+K, F1, F11, Ctrl+S, + − 0 1, K et [ ] (doublons de Espace, I et O).
 pub fn raccourcis_lecteur(s: &Settings) -> Vec<socle::ui::raccourcis::Entree> {
     use egui::{Key as K, Modifiers as M};
     use socle::ui::raccourcis::{Entree, Raccourci};
     let maj = M::SHIFT;
     let ctrl_maj = M { shift: true, ..M::COMMAND };
-    let defauts: [(&str, &str, M, K); 29] = [
+    let defauts: [(&str, &str, M, K); 30] = [
         ("table", tr!("Atelier"), M::NONE, K::T),
         ("volet", tr!("Volet"), M::NONE, K::P),
         ("epuree", tr!("Vue épurée"), M::NONE, K::Tab),
         ("plein", tr!("Plein écran"), M::NONE, K::F),
         ("ouvrir", tr!("Ouvrir…"), M::COMMAND, K::O),
         ("fermer", tr!("Fermer l'onglet"), M::COMMAND, K::W),
+        ("rouvrir", tr!("Rouvrir l'onglet fermé"), ctrl_maj, K::T),
         ("annuler", tr!("Annuler"), M::COMMAND, K::Z),
         ("supprimer", tr!("Supprimer"), M::NONE, K::Delete),
         ("renommer", tr!("Renommer…"), M::NONE, K::F2),
@@ -141,8 +147,8 @@ pub fn raccourcis_lecteur(s: &Settings) -> Vec<socle::ui::raccourcis::Entree> {
 }
 
 /// Identifiants des raccourcis réglables (chaînes statiques pour `keys`).
-const ID_TOUCHES: [&str; 29] = [
-    "volet",
+const ID_TOUCHES: [&str; 30] = [
+    "volet", "rouvrir",
     "supprimer", "renommer", "montrer", "chemin", "comparer",
     "table", "epuree", "plein", "ouvrir", "fermer", "annuler", "lecture", "recul10", "avance10", "imgprec", "imgsuiv", "debut", "fin", "toutgarder", "capture",
     "soustitres", "stmoins", "stplus", "fortsuiv", "fortprec", "exporter", "pivoterd", "pivoterg",
@@ -211,6 +217,8 @@ impl Settings {
 const MINI_PAGE: u32 = 96;
 
 struct ImgV {
+    /// D'où elle vient : décodée quand on la regarde (`demarrer`), libérée quand on s'en éloigne
+    src: ImgSrc,
     img: Arc<image::RgbaImage>,
     orig: (u32, u32),
     tex: Option<TextureHandle>,
@@ -227,6 +235,11 @@ struct ImgV {
     /// Augmente à chaque retouche ou annulation ; `rev_sauve` : celle de la dernière copie faite
     rev: u32,
     rev_sauve: u32,
+    /// Retouche calculée dans un fil, celles qui attendent leur tour, et l'enregistrement
+    /// demandé pendant ce temps (`true` : remplacer l'original)
+    calcul: Option<Receiver<Option<Retouchee>>>,
+    attente: std::collections::VecDeque<Retouche>,
+    enregistrer: Option<bool>,
     frames: usize,
     /// GIF animé : images + durée (s) ; textures créées au premier affichage.
     anim: Arc<Anim>,
@@ -234,8 +247,12 @@ struct ImgV {
     anim_t0: Instant,
     /// Chargement en arrière-plan : aperçu réduit d'abord, pleine définition ensuite
     pending: Option<Receiver<ImgMsg>>,
+    /// Son fil, tant qu'il travaille en priorité basse
+    fil: Option<std::thread::JoinHandle<()>>,
     /// Vrai quand `img` est en pleine définition (les modifications attendent ce moment)
     full: bool,
+    /// Préparée d'avance sans succès : on n'insiste pas
+    illisible: bool,
     /// Annule le décodage si l'onglet disparaît
     _load: crate::moments::CancelOnDrop,
     /// Image d'affichage déjà prête pour la texture (≤ 2560 px, préparée dans le fil),
@@ -243,16 +260,20 @@ struct ImgV {
     disp: Option<ColorImage>,
     /// Petite copie (≤ 480 px) : fond flou de A sous la photo
     fond_img: Option<Arc<image::RgbaImage>>,
+    /// Date de prise de vue et appareil, pour « Infos »
+    prise: Option<Box<crate::meta::Found>>,
     /// Très zoomée : la partie visible en pleine définition, et le dernier mouvement
     net: Option<comparer::Net>,
     geste: (Rect, Instant),
+    /// Double-clic : le zoom suivant garde en place le point sous la souris
+    ancrer: bool,
 }
 
 impl ImgV {
-    /// Vue vide : l'image arrive du fil lancé par `spawn_image_load`.
-    fn charger(src: ImgSrc, wake: Arc<dyn Fn() + Send + Sync>) -> ImgV {
-        let cancel = socle::Cancel::new(); // décodage arrêté si la vue disparaît
+    /// Vue vide ; rien n'est lu avant `demarrer`.
+    fn new(src: ImgSrc) -> ImgV {
         ImgV {
+            src,
             orig: (0, 0),
             img: Arc::new(image::RgbaImage::new(1, 1)),
             tex: None,
@@ -265,18 +286,65 @@ impl ImgV {
             history: Vec::new(),
             rev: 0,
             rev_sauve: 0,
+            calcul: None,
+            attente: Default::default(),
+            enregistrer: None,
             frames: 1,
             anim: Arc::default(),
             anim_tex: Vec::new(),
             anim_t0: Instant::now(),
-            pending: Some(spawn_image_load(src, wake, cancel.clone())),
-            _load: crate::moments::CancelOnDrop(cancel),
+            pending: None,
+            fil: None,
+            _load: crate::moments::CancelOnDrop(socle::Cancel::new()),
             full: false,
+            illisible: false,
             disp: None,
             fond_img: None,
+            prise: None,
             net: None,
             geste: (Rect::NOTHING, Instant::now()),
+            ancrer: false,
         }
+    }
+
+    /// Lance le décodage dans un fil, s'il n'est ni fait ni en route. `avance` : image préparée
+    /// d'avance, en priorité basse.
+    fn demarrer(&mut self, wake: &Arc<dyn Fn() + Send + Sync>, avance: bool) {
+        if !self.full && self.pending.is_none() {
+            let cancel = socle::Cancel::new(); // décodage arrêté si la vue disparaît
+            let (rx, fil) = spawn_image_load(self.src.clone(), wake.clone(), cancel.clone(), avance);
+            (self.pending, self.fil) = (Some(rx), avance.then_some(fil));
+            self._load = crate::moments::CancelOnDrop(cancel);
+        } else if !avance && let Some(fil) = self.fil.take() {
+            // préparée d'avance, et regardée avant d'être prête : elle passe devant
+            use std::os::windows::io::AsRawHandle;
+            use windows::Win32::System::Threading::{SetThreadPriority, THREAD_PRIORITY_NORMAL};
+            let _ = unsafe { SetThreadPriority(windows::Win32::Foundation::HANDLE(fil.as_raw_handle()), THREAD_PRIORITY_NORMAL) };
+        }
+    }
+
+    fn charger(src: ImgSrc, wake: Arc<dyn Fn() + Send + Sync>) -> ImgV {
+        let mut v = ImgV::new(src);
+        v.demarrer(&wake, false);
+        v
+    }
+
+    /// Rien de l'utilisateur n'est perdu si l'image est relue plus tard.
+    fn intacte(&self) -> bool {
+        self.history.is_empty() && self.undo.is_empty() && self.calcul.is_none() && self.attente.is_empty()
+    }
+
+    /// Mémoire tenue par l'image et ses copies (octets).
+    fn poids(&self) -> usize {
+        let px = |c: &ColorImage| c.pixels.len() * 4;
+        self.img.as_raw().len() + self.disp.as_ref().map_or(0, px) * 2 + self.anim.iter().map(|a| px(&a.0)).sum::<usize>() * 2
+    }
+
+    /// Rend la mémoire d'une image intacte ; zoom, taille et fond restent.
+    fn liberer(&mut self) {
+        let (zoom, orig, fond) = (self.zoom, self.orig, self.fond_img.take());
+        *self = ImgV::new(self.src.clone());
+        (self.zoom, self.orig, self.fond_img) = (zoom, orig, fond);
     }
 
     /// Prend ce que le fil a déjà envoyé ; renvoie son erreur éventuelle.
@@ -294,14 +362,18 @@ impl ImgV {
                     ImgMsg::Full(img, disp, anim) => {
                         self.orig = img.dimensions();
                         self.img = Arc::new(img);
-                        self.disp = Some(disp);
+                        // sans copie d'écran : l'aperçu déjà affiché est à la bonne taille
+                        if let Some(d) = disp {
+                            self.disp = Some(d);
+                            self.dirty = true;
+                        }
                         self.frames = anim.len().max(1);
                         self.anim = Arc::new(anim);
                         self.full = true;
-                        self.dirty = true;
                     }
-                    ImgMsg::Fond(i) => {
+                    ImgMsg::Fond(i, prise) => {
                         self.fond_img = Some(Arc::new(i));
+                        self.prise = prise;
                         fini = true;
                     }
                     ImgMsg::Err(e) => err = Some(e),
@@ -319,9 +391,48 @@ impl ImgV {
         if self.full { self.img.dimensions() } else { self.orig }
     }
 
+    /// Calcule la retouche suivante dans un fil, s'il est libre.
+    fn retoucher(&mut self, wake: &Arc<dyn Fn() + Send + Sync>) {
+        if self.calcul.is_some() {
+            return;
+        }
+        let Some(r) = self.attente.pop_front() else { return };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (img, anim, wake) = (self.img.clone(), self.anim.clone(), wake.clone());
+        std::thread::spawn(move || {
+            let _ = tx.send(r.appliquer(&img).map(|i| {
+                let anim = if anim.len() > 1 { r.animer(&anim) } else { Vec::new() };
+                Retouchee { disp: display_copy(&i), img: i, anim, r }
+            }));
+            wake();
+        });
+        self.calcul = Some(rx);
+    }
+
+    /// Prend la retouche finie, s'il y en a une, et lance la suivante.
+    fn retouche_finie(&mut self, wake: &Arc<dyn Fn() + Send + Sync>) {
+        let Some(recu) = self.calcul.as_ref().map(|rx| rx.try_recv()) else { return };
+        if matches!(recu, Err(std::sync::mpsc::TryRecvError::Empty)) {
+            return;
+        }
+        self.calcul = None;
+        if let Ok(Some(n)) = recu {
+            self.undo.push((self.img.clone(), self.anim.clone()));
+            // au plus 8 étapes et ~512 Mo d'images gardées pour Annuler (une photo 24 Mpx = 96 Mo)
+            let poids = |u: &(Arc<image::RgbaImage>, Arc<Anim>)| u.0.as_raw().len() + u.1.iter().map(|a| a.0.pixels.len() * 4).sum::<usize>();
+            while self.undo.len() > 8 || (self.undo.len() > 1 && self.undo.iter().map(poids).sum::<usize>() > 512 << 20) {
+                self.undo.remove(0);
+            }
+            self.remplacer(Arc::new(n.img), Arc::new(n.anim), n.disp);
+            self.history.push(n.r);
+            self.zoom = None;
+        }
+        self.retoucher(wake);
+    }
+
     /// Nouvelle image après une retouche ou son annulation.
-    fn remplacer(&mut self, img: Arc<image::RgbaImage>, anim: Arc<Anim>) {
-        self.disp = Some(display_copy(&img));
+    fn remplacer(&mut self, img: Arc<image::RgbaImage>, anim: Arc<Anim>, disp: ColorImage) {
+        self.disp = Some(disp);
         (self.img, self.anim) = (img, anim);
         self.anim_tex.clear();
         self.net = None;
@@ -330,11 +441,21 @@ impl ImgV {
     }
 }
 
+/// Résultat d'une retouche calculée dans un fil.
+struct Retouchee {
+    r: Retouche,
+    img: image::RgbaImage,
+    disp: ColorImage,
+    anim: Anim,
+}
+
 enum ImgMsg {
     Preview(ColorImage, (u32, u32)),
-    Full(image::RgbaImage, ColorImage, Anim),
-    /// petite copie pour le fond de A, envoyée après l'image (ne la retarde pas)
-    Fond(image::RgbaImage),
+    /// Pleine définition, et sa copie d'écran si aucun aperçu n'est parti avant
+    Full(image::RgbaImage, Option<ColorImage>, Anim),
+    /// petite copie pour le fond de A, et date et appareil (EXIF), envoyés après l'image (ne la
+    /// retardent pas)
+    Fond(image::RgbaImage, Option<Box<crate::meta::Found>>),
     Err(String),
 }
 
@@ -351,6 +472,7 @@ fn display_copy(img: &image::RgbaImage) -> ColorImage {
 }
 
 /// D'où vient une image : un fichier, ou une page d'un CBZ (archive, nom dans l'archive).
+#[derive(Clone)]
 enum ImgSrc {
     Fichier(PathBuf),
     Page(PathBuf, String),
@@ -387,9 +509,13 @@ impl CbzV {
 
 /// Décode une image dans un fil : aperçu rapide (gros JPEG), puis pleine définition
 /// et copie réduite pour l'écran.
-fn spawn_image_load(src: ImgSrc, wake: Arc<dyn Fn() + Send + Sync>, cancel: socle::Cancel) -> Receiver<ImgMsg> {
+fn spawn_image_load(src: ImgSrc, wake: Arc<dyn Fn() + Send + Sync>, cancel: socle::Cancel, avance: bool) -> (Receiver<ImgMsg>, std::thread::JoinHandle<()>) {
     let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
+    let fil = std::thread::spawn(move || {
+        if avance {
+            priorite_basse();
+        }
+        let mut apercu = false;
         let (path, page) = match src {
             ImgSrc::Fichier(p) => (p, None),
             ImgSrc::Page(p, n) => (p, Some(n)),
@@ -401,15 +527,19 @@ fn spawn_image_load(src: ImgSrc, wake: Arc<dyn Fn() + Send + Sync>, cancel: socl
                 && orig.0.max(orig.1) > 2560 {
                     let ci = ColorImage::from_rgba_unmultiplied([img.width() as usize, img.height() as usize], img.as_raw());
                     let _ = tx.send(ImgMsg::Preview(ci, orig));
+                    apercu = true;
                     wake();
                 }
+        if cancel.is_cancelled() {
+            return;
+        }
         let lue = match &page {
             Some(n) => crate::archive::page(&path, n),
             None => crate::wic::open_any_with(&path, &cancel),
         };
         match lue {
             Ok(img) => {
-                let disp = display_copy(&img);
+                let disp = (!apercu).then(|| display_copy(&img));
                 let anim = if ext == "gif" { load_gif(&path) } else { Vec::new() };
                 let k = 480.0 / img.width().max(img.height()).max(1) as f32;
                 let (w, h) = (((img.width() as f32 * k.min(1.0)) as u32).max(1), ((img.height() as f32 * k.min(1.0)) as u32).max(1));
@@ -417,7 +547,9 @@ fn spawn_image_load(src: ImgSrc, wake: Arc<dyn Fn() + Send + Sync>, cancel: socl
                 let petite = petite.unwrap_or_else(|| img.clone());
                 let _ = tx.send(ImgMsg::Full(img, disp, anim));
                 wake();
-                let _ = tx.send(ImgMsg::Fond(petite));
+                let lisible = page.is_none() && matches!(ext.as_str(), "jpg" | "jpeg" | "jpe" | "jfif" | "png" | "webp") && std::fs::metadata(&path).is_ok_and(|m| m.len() < 100 << 20);
+                let prise = lisible.then(|| std::fs::read(&path).ok().and_then(|b| crate::meta::analyse(&b).ok())).flatten();
+                let _ = tx.send(ImgMsg::Fond(petite, prise.map(Box::new)));
             }
             Err(e) => {
                 let _ = tx.send(ImgMsg::Err(e));
@@ -425,7 +557,7 @@ fn spawn_image_load(src: ImgSrc, wake: Arc<dyn Fn() + Send + Sync>, cancel: socl
         }
         wake();
     });
-    rx
+    (rx, fil)
 }
 
 struct TxtV {
@@ -447,7 +579,9 @@ struct PdfV {
     pages: u32,
     sizes: Vec<(f32, f32)>,
     tex: HashMap<u32, (u32, TextureHandle)>,
+    /// Pages demandées au fil ; `demandes` : celles de l'image en cours, envoyées ensemble
     pending: HashSet<(u32, u32)>,
+    demandes: Vec<(u32, u32)>,
     page: u32,
     zoom: f32,
     err: Option<String>,
@@ -477,6 +611,20 @@ struct PdfV {
 }
 
 impl PdfV {
+    /// Demande la page `i` en `largeur` pixels, si ce n'est déjà fait.
+    fn demander(&mut self, i: u32, largeur: u32) {
+        if self.pending.insert((i, largeur)) {
+            self.demandes.push((i, largeur));
+        }
+    }
+
+    /// Envoie les demandes de cette image, dans l'ordre où elles ont été faites (de haut en bas).
+    fn envoyer(&mut self) {
+        if !self.demandes.is_empty() {
+            let _ = self.w.req.send(std::mem::take(&mut self.demandes));
+        }
+    }
+
     /// Pages affichées ensemble avec la page `i` : seule, ou couverture puis 2-3, 4-5…
     fn ligne(&self, i: u32) -> (u32, u32) {
         if !self.double || i == 0 {
@@ -551,9 +699,9 @@ enum View {
     Image(Box<ImgV>),
     Text(Box<TxtV>),
     Pdf(Box<PdfV>),
-    Docx(Vec<Block>),
+    Docx(Box<word::DocV>),
     /// Document Word en cours de lecture (fil)
-    DocxLoading(Receiver<Result<Vec<Block>, String>>),
+    DocxLoading(Receiver<Result<word::DocV, String>>),
     Media(Box<MedV>),
     /// Archive en cours de lecture (fil)
     Attente(Receiver<Result<Archive, String>>),
@@ -572,8 +720,15 @@ struct Tab {
     sel: (Option<f64>, Option<f64>),
     /// Fermeture refusée une fois : la suivante passe (dans les 10 s)
     confirm_close: Option<Instant>,
-    /// Fichiers voisins (date du dossier, liste) pour PgPréc / PgSuiv
-    nb: Option<(Option<std::time::SystemTime>, Arc<Vec<PathBuf>>)>,
+    /// Numéro de la dernière image où l'onglet était affiché (les plus anciens rendent leur mémoire)
+    vu: u64,
+}
+
+/// Fichiers voisins d'un dossier, gardés tant que sa date ne change pas.
+struct ListeDossier {
+    dossier: PathBuf,
+    date: Option<std::time::SystemTime>,
+    fichiers: Arc<Vec<PathBuf>>,
 }
 
 impl Tab {
@@ -583,7 +738,7 @@ impl Tab {
     fn dirty(&self) -> bool {
         match &self.view {
             View::Text(t) => t.text != t.saved,
-            View::Image(i) => !i.history.is_empty() && i.rev != i.rev_sauve,
+            View::Image(i) => i.calcul.is_some() || !i.history.is_empty() && i.rev != i.rev_sauve,
             _ => false,
         }
     }
@@ -617,6 +772,13 @@ struct Job {
     /// Demande d'arrêt, vue au prochain pas du travail
     arret: Arc<AtomicBool>,
     apres: Apres,
+}
+
+impl Job {
+    /// Enregistre l'image de cet onglet.
+    fn concerne(&self, onglet: u64) -> bool {
+        matches!(self.apres, Apres::Copie(i, _) | Apres::Original(i, ..) if i == onglet)
+    }
 }
 
 /// Suite à donner à un travail fini.
@@ -658,6 +820,12 @@ pub struct App {
     fond_rx: Option<(FondCle, Receiver<socle::theme::fond::Calques>, socle::Cancel)>,
     /// Vignettes du dossier (bande de A, planche contact de B)
     planche: Option<table::Planche>,
+    /// Listes des derniers dossiers regardés (un par onglet affiché, 4 au plus)
+    listes: Vec<ListeDossier>,
+    /// Images prêtes d'avance : la suivante (dans le dernier sens choisi) et celle qu'on vient de
+    /// quitter, avec la taille et la date du fichier au moment de la lecture
+    avance: Vec<(PathBuf, Option<crate::textdoc::Stamp>, Box<ImgV>)>,
+    sens: i32,
     /// Tailles des fichiers voisins (liste du dossier)
     tailles: HashMap<PathBuf, u64>,
     /// Proportion du rognage (index dans `table::RATIOS`)
@@ -717,6 +885,15 @@ pub struct App {
     renommer: Option<fichiers::Renommer>,
     /// Aperçu rapide en cours (Espace dans l'Explorateur) : Échap le referme
     preview: Option<Preview>,
+    /// Fichiers des derniers onglets fermés (Ctrl+Maj+T)
+    fermes: Vec<PathBuf>,
+    /// Image en cours de copie dans le presse-papiers (fil)
+    copie: Option<Receiver<bool>>,
+    /// Fenêtre gardée au-dessus des autres, et la demande de changement
+    pub dessus: bool,
+    pub want_dessus: Option<bool>,
+    /// Récents encore présents sur le disque, vérifiés dans un fil
+    accueil: Option<ui::Accueil>,
     /// Palette de commandes Ctrl+K et aide F1 (socle)
     palette: socle::ui::Palette,
     help_open: bool,
@@ -760,7 +937,10 @@ impl App {
         // Segoe UI Black pour les titres et compteurs d'affiche de A.
         theme::install_fonts_with(ctx, theme::FontOptions { bold: true, ..Default::default() });
         if !crate::discret() {
-            std::thread::spawn(crate::moments::prune_cache);
+            std::thread::spawn(|| {
+                crate::moments::prune_cache();
+                table::cache_vignettes().prune(100 << 20);
+            });
         }
         // Ancien bouton soleil / lune : « sombre » devient le thème choisi ; « clair » était le
         // défaut, il laisse le thème suivre Windows.
@@ -802,6 +982,9 @@ impl App {
             fond_cle: None,
             fond_rx: None,
             planche: None,
+            listes: Vec::new(),
+            avance: Vec::new(),
+            sens: 1,
             tailles: HashMap::new(),
             ratio: 0,
             extrait: Extrait::Copie,
@@ -845,6 +1028,11 @@ impl App {
             renommer: None,
             cmp: None,
             preview: None,
+            fermes: Vec::new(),
+            copie: None,
+            dessus: false,
+            want_dessus: None,
+            accueil: None,
             palette: { let mut pl = socle::ui::Palette::default(); pl.recent = s.palette_recent.clone(); pl },
             help_open: false,
             preview_only: false,
@@ -873,7 +1061,7 @@ impl App {
     }
 
     /// Réglages de test (captures automatiques) : LECTEUR_DARK=0|1, LECTEUR_TABLE (mode B),
-    /// LECTEUR_SCENE=crop|reglages|palette.
+    /// LECTEUR_SCENE=crop|reglages|palette|conversion.
     pub fn test_env(&mut self, ctx: &egui::Context) {
         // LECTEUR_IMPORT=<thème.json> : importe un thème comme le bouton des réglages ; le message
         // est écrit dans <LECTEUR_SHOT>.import.txt
@@ -900,6 +1088,12 @@ impl App {
             }
             Ok("reglages") => self.reglages = true,
             Ok("palette") => self.palette.open(),
+            Ok("conversion") => self.start_job("→ MP4".into(), |pr| {
+                loop {
+                    pr(0.42);
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+            }),
             _ => {}
         }
     }
@@ -1002,7 +1196,7 @@ impl App {
             View::Error(e) => return format!("ERREUR {e}"),
             View::Image(v) => format!("{}x{} images={}{} zoom={:?}", v.dims().0, v.dims().1, v.frames, if v.full { "" } else { " (chargement)" }, v.zoom),
             View::Text(v) => format!("{} lignes", v.text.lines().count()),
-            View::Docx(b) => format!("{} blocs", b.len()),
+            View::Docx(d) => format!("{} blocs", d.blocs.len()),
             View::DocxLoading(_) | View::Attente(_) => "lecture".into(),
             View::Zip(z) => format!("{} entrées", z.len()),
             View::Cbz(v) => format!("page {}/{} {}x{}", v.page + 1, v.pages.len(), v.img.dims().0, v.img.dims().1),
@@ -1065,6 +1259,7 @@ impl App {
         }
         self.target = None;
         self.last_out.clear();
+        self.charger_images(); // sans attendre la première image dessinée
     }
 
     /// Aperçu rapide : ouvre le fichier en vue épurée ; Échap (ou Espace hors vidéo) le referme
@@ -1222,6 +1417,42 @@ impl App {
         self.s.recents.truncate(12);
     }
 
+    /// Ctrl+Maj+T : le dernier onglet fermé, à la même page ou au même instant.
+    pub(crate) fn rouvrir(&mut self, ctx: &egui::Context) {
+        while let Some(p) = self.fermes.pop() {
+            if !self.tabs.iter().any(|t| t.path == p) && p.is_file() {
+                return self.open_paths(ctx, vec![p]);
+            }
+        }
+        self.toasts.info(tr!("Rien à rouvrir."));
+    }
+
+    /// Ctrl+C : l'image affichée, retouches comprises.
+    pub(crate) fn copier_image(&mut self) {
+        let v = match self.tabs.get(self.active).map(|t| &t.view) {
+            Some(View::Image(v)) => v,
+            Some(View::Cbz(v)) => &v.img,
+            _ => return,
+        };
+        if !v.full || v.calcul.is_some() {
+            self.toasts.info(tr!("Chargement…"));
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (img, wake) = (v.img.clone(), self.wake.clone());
+        std::thread::spawn(move || {
+            // un essai ne touche pas au presse-papiers
+            let _ = tx.send(crate::discret() || arboard_copy(img.as_raw(), img.width(), img.height()));
+            wake();
+        });
+        self.copie = Some(rx);
+    }
+
+    /// Arrête les conversions et les coupes en cours ; un enregistrement va au bout.
+    pub(crate) fn arreter_conversions(&mut self) {
+        self.jobs.iter().filter(|j| j.apres == Apres::Sortie).for_each(|j| j.arret.store(true, Ordering::Relaxed));
+    }
+
     fn load(&mut self, _ctx: &egui::Context, path: PathBuf, autoplay: bool) -> Tab {
         self.remember(&path);
         let mut k = kind::of(&path);
@@ -1232,7 +1463,12 @@ impl App {
         let restore = self.s.positions.get(&ps).copied();
         let view = match k {
             // Rien n'est décodé ici : l'onglet apparaît tout de suite, l'image arrive du fil.
-            Kind::Image => View::Image(Box::new(ImgV::charger(ImgSrc::Fichier(path.clone()), self.wake.clone()))),
+            // Lue quand l'onglet est affiché (`charger_images`) : vingt photos ouvertes d'un coup n'en
+            // décodent qu'une. Peut-être déjà prête, si elle est voisine de la précédente.
+            Kind::Image => View::Image(match self.avance.iter().position(|a| a.0 == path && a.1 == crate::textdoc::stamp(&path)) {
+                Some(i) => self.avance.remove(i).2,
+                None => Box::new(ImgV::new(ImgSrc::Fichier(path.clone()))),
+            }),
             Kind::Zip | Kind::Cbz => self.lire_archive(&path, k),
             Kind::Text | Kind::Unknown => {
                 const MAX: usize = 8 << 20;
@@ -1275,6 +1511,7 @@ impl App {
                     sizes: vec![],
                     tex: HashMap::new(),
                     pending: HashSet::new(),
+                    demandes: Vec::new(),
                     page,
                     zoom: 1.0,
                     err: None,
@@ -1301,7 +1538,7 @@ impl App {
                 let (tx, rx) = std::sync::mpsc::channel();
                 let (ps2, wake) = (ps.clone(), self.wake.clone());
                 std::thread::spawn(move || {
-                    let _ = tx.send(docx::parse(&ps2));
+                    let _ = tx.send(docx::parse(&ps2).map(word::DocV::new));
                     wake();
                 });
                 View::DocxLoading(rx)
@@ -1391,7 +1628,7 @@ impl App {
             view,
             sel: (None, None),
             confirm_close: None,
-            nb: None,
+            vu: 0,
         }
     }
 
@@ -1483,7 +1720,13 @@ impl App {
             return;
         }
         self.store_position(i);
-        self.tabs.remove(i);
+        let t = self.tabs.remove(i);
+        if self.preview.is_none() && !self.preview_only {
+            self.fermes.retain(|p| *p != t.path);
+            self.fermes.push(t.path);
+            let trop = self.fermes.len().saturating_sub(20);
+            self.fermes.drain(..trop);
+        }
         if i < self.active {
             self.active -= 1; // l'onglet affiché reste affiché
         }
@@ -1499,6 +1742,7 @@ impl App {
             self.say(tr!("Enregistrez d'abord."), true);
             return;
         }
+        self.sens = dir;
         let list = self.neighbours(self.active);
         let Some(t) = self.tabs.get(self.active) else { return };
         let Some(pos) = list.iter().position(|p| *p == t.path) else { return };
@@ -1517,21 +1761,89 @@ impl App {
         if let View::Image(v) = &mut tab.view {
             v.zoom = z;
         }
-        self.tabs[self.active] = tab;
+        let quitte = std::mem::replace(&mut self.tabs[self.active], tab);
+        // récents : le dernier fichier vu du dossier, pas tous ceux qu'on a fait défiler
+        let q = quitte.path.to_string_lossy();
+        self.s.recents.retain(|r| *r != q);
+        // celle qu'on quitte reste prête : revenir en arrière est immédiat
+        if let View::Image(mut v) = quitte.view
+            && v.full && v.intacte() && !self.preview_only {
+                (v.zoom, v.crop, v.crop_rect, v.net) = (None, false, None, None);
+                self.avance.push((quitte.path.clone(), Some(crate::textdoc::Stamp::new(quitte.modified, quitte.size)), v));
+            }
         self.target = None;
+    }
+
+    /// Décode l'image de l'onglet affiché, prépare la suivante du dossier, et rend la mémoire des
+    /// onglets qu'on ne regarde plus. Appelée après chaque dessin et à l'ouverture de fichiers.
+    fn charger_images(&mut self) {
+        /// Images gardées en mémoire hors de l'onglet affiché (octets), et la plus grande préparée
+        const RESERVE: usize = 400 << 20;
+        const MAX_AVANCE: u64 = 64_000_000;
+        let dessin = self.dessins;
+        let Some(t) = self.tabs.get_mut(self.active) else {
+            self.avance.clear();
+            return;
+        };
+        t.vu = dessin;
+        let (path, mut prete) = (t.path.clone(), false);
+        if let View::Image(v) = &mut t.view {
+            v.demarrer(&self.wake, false);
+            prete = v.full;
+        }
+        // onglets : les derniers regardés restent prêts, dans la limite de la réserve
+        let mut autres: Vec<(u64, usize)> = self.tabs.iter().enumerate().filter(|(i, t)| *i != self.active && matches!(&t.view, View::Image(v) if (v.full || v.pending.is_some()) && v.intacte())).map(|(i, t)| (t.vu, i)).collect();
+        autres.sort_unstable_by_key(|a| std::cmp::Reverse(a.0));
+        let mut total = 0;
+        for (_, i) in autres {
+            let View::Image(v) = &mut self.tabs[i].view else { continue };
+            total += v.poids();
+            if total > RESERVE || !v.full {
+                v.liberer(); // en route : arrêtée, elle repartira si on y revient
+            }
+        }
+        // dossier : la suivante, une fois celle-ci affichée et la liste lue (2e image dessinée)
+        if self.preview_only || self.cmp.is_some() || kind::of(&path) != Kind::Image {
+            self.avance.clear();
+            return;
+        }
+        if dessin == 0 || !prete {
+            return;
+        }
+        let list = self.neighbours(self.active);
+        let Some(pos) = list.iter().position(|p| *p == path) else { return };
+        let voisin = |d: i32| &list[(pos as i32 + d).rem_euclid(list.len() as i32) as usize];
+        let (suivant, precedent) = (voisin(self.sens), voisin(-self.sens));
+        self.avance.retain(|a| a.0 != path && (a.0 == *suivant || a.0 == *precedent));
+        if *suivant != path && kind::of(suivant) == Kind::Image && !self.avance.iter().any(|a| a.0 == *suivant) {
+            self.avance.push((suivant.clone(), crate::textdoc::stamp(suivant), Box::new(ImgV::new(ImgSrc::Fichier(suivant.clone())))));
+        }
+        for (p, _, v) in &mut self.avance {
+            if v.recevoir().is_some() {
+                v.liberer(); // relue en y arrivant : c'est là que l'erreur se dit
+                v.illisible = true;
+            }
+            let trop = v.orig.0 as u64 * v.orig.1 as u64 > MAX_AVANCE;
+            if p == suivant && !trop && !v.illisible {
+                v.demarrer(&self.wake, true);
+            } else if trop && (v.full || v.pending.is_some()) {
+                v.liberer();
+            }
+        }
     }
 
     /// Fichiers voisins de l'onglet `i`, gardés en mémoire tant que la date du dossier ne change pas.
     pub(crate) fn neighbours(&mut self, i: usize) -> Arc<Vec<PathBuf>> {
-        let Some(t) = self.tabs.get_mut(i) else { return Arc::default() };
-        let stamp = t.path.parent().and_then(|d| std::fs::metadata(d).ok()).and_then(|m| m.modified().ok());
-        if let Some((s, l)) = &t.nb
-            && *s == stamp {
-                return l.clone();
-            }
-        let l = Arc::new(kind::neighbours(&t.path));
-        t.nb = Some((stamp, l.clone()));
-        l
+        let Some(d) = self.tabs.get(i).and_then(|t| t.path.parent()) else { return Arc::default() };
+        let date = std::fs::metadata(d).ok().and_then(|m| m.modified().ok());
+        if let Some(l) = self.listes.iter().find(|l| l.dossier == d && l.date == date) {
+            return l.fichiers.clone();
+        }
+        let (dossier, fichiers) = (d.to_path_buf(), Arc::new(kind::neighbours(d)));
+        self.listes.retain(|l| l.dossier != dossier);
+        self.listes.truncate(3);
+        self.listes.insert(0, ListeDossier { dossier, date, fichiers: fichiers.clone() });
+        fichiers
     }
 
     /// Bascule clair / sombre (raccourci de l'ancien bouton soleil / lune).
@@ -1615,6 +1927,7 @@ impl App {
             self.quit_warned = None;
         }
         let mut new_frames = 0u64;
+        let mut a_enregistrer = None;
         let active = self.active;
         let chrome = self.chrome;
         let preview_only = self.preview_only;
@@ -1779,6 +2092,10 @@ impl App {
                 }
                 View::Image(v) => {
                     let err = v.recevoir();
+                    v.retouche_finie(&self.wake);
+                    if v.calcul.is_none() && let Some(r) = v.enregistrer.take() {
+                        a_enregistrer = Some((i, r));
+                    }
                     if let Some(e) = err {
                         t.view = View::Error(tr!("Image illisible : {e}", e = e));
                     }
@@ -1811,7 +2128,7 @@ impl App {
                     let got = rx.try_recv().ok();
                     if let Some(r) = got {
                         t.view = match r {
-                            Ok(b) => View::Docx(b),
+                            Ok(d) => View::Docx(Box::new(d)),
                             Err(e) => View::Error(tr!("Document illisible : {e}", e = e)),
                         };
                     }
@@ -1910,6 +2227,13 @@ impl App {
                 _ => {}
             }
         }
+        if let Some(ok) = self.copie.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            self.copie = None;
+            if ok { self.toasts.ok(tr!("Image copiée")) } else { self.toasts.error(tr!("Copie impossible.")) };
+        }
+        if let Some((i, r)) = a_enregistrer {
+            self.enregistrer_image(i, r);
+        }
         self.video_frames += new_frames;
         let title = match self.tabs.get(self.active) {
             Some(t) => format!("{}{} — Viewer", if t.dirty() { "● " } else { "" }, t.name()),
@@ -1943,6 +2267,12 @@ impl App {
         if act.contains(&"fermer") {
             self.close(self.active);
         }
+        if act.contains(&"rouvrir") {
+            self.rouvrir(ctx);
+        }
+        if !typing && ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Copy))) {
+            self.copier_image();
+        }
         if ctrl && pressed(Key::Tab) && !self.tabs.is_empty() {
             self.active = if shift { (self.active + self.tabs.len() - 1) % self.tabs.len() } else { (self.active + 1) % self.tabs.len() };
         }
@@ -1967,7 +2297,12 @@ impl App {
             self.want_fullscreen = Some(!self.fullscreen);
         }
         if pressed(Key::Escape) {
-            // recherche d'un PDF posée sur la page : Échap la ferme d'abord
+            // recherche posée sur la page (Word, PDF sans volet) : Échap la ferme d'abord
+            if let Some(View::Docx(d)) = self.tabs.get_mut(self.active).map(|t| &mut t.view)
+                && d.cherche.ouverte {
+                    d.cherche.ouverte = false;
+                    return;
+                }
             if (self.fullscreen || !self.panels)
                 && let Some(View::Pdf(v)) = self.tabs.get_mut(self.active).map(|t| &mut t.view)
                 && v.find_open {
@@ -2056,10 +2391,30 @@ impl App {
         if pressed(Key::Enter) && matches!(self.tabs.get(self.active).map(|t| &t.view), Some(View::Image(v)) if v.crop && v.crop_rect.is_some()) {
             self.edit_image("Rogner");
         }
-        if pressed(Key::PageDown) {
+        // dans un document, les touches de défilement restent dans le document ; Ctrl change de fichier
+        let doc = matches!(self.tabs.get(self.active).map(|t| &t.view), Some(View::Pdf(_) | View::Docx(_) | View::Text(_)));
+        if doc && !ctrl {
+            let d = if pressed(Key::ArrowDown) {
+                Some(Defile::Points(60.0))
+            } else if pressed(Key::ArrowUp) {
+                Some(Defile::Points(-60.0))
+            } else if pressed(Key::PageDown) || pressed(Key::Space) && !shift {
+                Some(Defile::Ecrans(1.0))
+            } else if pressed(Key::PageUp) || pressed(Key::Space) {
+                Some(Defile::Ecrans(-1.0))
+            } else if pressed(Key::Home) {
+                Some(Defile::Bout(false))
+            } else if pressed(Key::End) {
+                Some(Defile::Bout(true))
+            } else {
+                None
+            };
+            if let Some(d) = d {
+                ctx.data_mut(|m| m.insert_temp(egui::Id::unique("defiler"), d));
+            }
+        } else if pressed(Key::PageDown) {
             self.neighbour(ctx, 1);
-        }
-        if pressed(Key::PageUp) {
+        } else if pressed(Key::PageUp) {
             self.neighbour(ctx, -1);
         }
         let (mut no_subs, mut export) = (false, false);
@@ -2202,6 +2557,7 @@ impl App {
                     v.zoom = (v.zoom / 1.2).max(0.3);
                 }
             }
+            View::Docx(d) if ctrl && pressed(Key::F) => (d.cherche.ouverte, d.cherche.focus) = (true, true),
             View::Image(v) => {
                 zoom_clavier(v, &pressed);
                 if a("pivoterd") || a("pivoterg") {
@@ -2347,7 +2703,7 @@ impl App {
 
     /// L'image de cet onglet est en cours d'enregistrement.
     fn s_enregistre(&self, id: u64) -> bool {
-        self.jobs.iter().any(|j| matches!(j.apres, Apres::Copie(i, _) | Apres::Original(i, ..) if i == id))
+        self.jobs.iter().any(|j| j.concerne(id))
     }
 
     fn source_of(&self, i: usize) -> Source {
@@ -2366,6 +2722,10 @@ impl App {
     }
 
     fn start_convert(&mut self, tg: Target, tabs: Vec<usize>) {
+        if tabs.iter().any(|i| matches!(&self.tabs[*i].view, View::Image(v) if v.calcul.is_some())) {
+            self.toasts.info(tr!("Chargement…")); // une retouche se termine
+            return;
+        }
         let sources: Vec<Source> = tabs.iter().map(|i| self.source_of(*i)).collect();
         let opts = self.opts.clone();
         let n = sources.len();
@@ -2573,11 +2933,16 @@ impl App {
         if !self.retouchable() {
             return;
         }
-        if let Some(View::Image(v)) = self.tabs.get_mut(self.active).map(|t| &mut t.view)
-            && let Some((img, anim)) = v.undo.pop() {
-                v.remplacer(img, anim);
-                v.history.pop();
-            }
+        let Some(View::Image(v)) = self.tabs.get_mut(self.active).map(|t| &mut t.view) else { return };
+        // une retouche en attente ou en calcul : c'est elle qu'on abandonne
+        if v.attente.pop_back().is_some() || v.calcul.take().is_some() {
+            return;
+        }
+        if let Some((img, anim)) = v.undo.pop() {
+            let disp = display_copy(&img);
+            v.remplacer(img, anim, disp);
+            v.history.pop();
+        }
     }
 
     fn edit_image(&mut self, what: &str) {
@@ -2593,29 +2958,24 @@ impl App {
             let r = Rect::from_two_pos(a, b);
             [r.min.x.max(0.0) as u32, r.min.y.max(0.0) as u32, r.width() as u32, r.height() as u32]
         });
-        let r = Retouche { nom: what.to_string(), cadre: cadre.filter(|_| what == "Rogner") };
-        let Some(img) = r.appliquer(&v.img) else { return };
-        let anim = Arc::new(if v.anim.len() > 1 { r.animer(&v.anim) } else { Vec::new() });
         (v.crop, v.crop_rect) = (false, None);
-        v.undo.push((v.img.clone(), v.anim.clone()));
-        // au plus 8 étapes et ~512 Mo d'images gardées pour Annuler (une photo 24 Mpx = 96 Mo)
-        let poids = |u: &(Arc<image::RgbaImage>, Arc<Anim>)| u.0.as_raw().len() + u.1.iter().map(|a| a.0.pixels.len() * 4).sum::<usize>();
-        while v.undo.len() > 8 || (v.undo.len() > 1 && v.undo.iter().map(poids).sum::<usize>() > 512 << 20) {
-            v.undo.remove(0);
-        }
-        v.remplacer(Arc::new(img), anim);
-        v.history.push(r);
-        v.zoom = None;
+        v.attente.push_back(Retouche { nom: what.to_string(), cadre: cadre.filter(|_| what == "Rogner") });
+        v.retoucher(&self.wake);
     }
 
     /// Enregistre l'image retouchée, dans un fil : à côté, ou à la place de l'original (copié avant
     /// dans les sauvegardes).
-    fn enregistrer_image(&mut self, replace: bool) {
-        if !self.retouchable() {
+    fn enregistrer_image(&mut self, i: usize, replace: bool) {
+        let Some(t) = self.tabs.get_mut(i) else { return };
+        let View::Image(v) = &mut t.view else { return };
+        if v.calcul.is_some() {
+            v.enregistrer = Some(replace); // la retouche se termine : enregistré juste après
             return;
         }
-        let Some(t) = self.tabs.get(self.active) else { return };
-        let View::Image(v) = &t.view else { return };
+        if self.jobs.iter().any(|j| j.concerne(t.id)) {
+            self.toasts.info(tr!("Enregistrement…"));
+            return;
+        }
         if v.history.is_empty() {
             return;
         }
@@ -2652,7 +3012,7 @@ impl App {
         let Some(t) = self.tabs.get_mut(self.active) else { return };
         let v = match &mut t.view {
             View::Text(v) => v,
-            View::Image(_) => return self.enregistrer_image(replace),
+            View::Image(_) => return self.enregistrer_image(self.active, replace),
             _ => return,
         };
         // Rien à enregistrer (texte inchangé ou tronqué) : pas de sauvegarde inutile
@@ -2699,6 +3059,32 @@ fn titres_surs(p: &Path) -> bool {
     !matches!(kind::ext(p).as_str(), "mp4" | "m4v" | "mov" | "m4a")
 }
 
+/// Défilement demandé au clavier : points, écrans, ou un bout du document (`true` : la fin).
+#[derive(Clone, Copy)]
+enum Defile {
+    Points(f32),
+    Ecrans(f32),
+    Bout(bool),
+}
+
+impl Default for Defile {
+    fn default() -> Self {
+        Defile::Points(0.0)
+    }
+}
+
+/// Applique le défilement demandé au clavier ; à appeler dans la zone qui défile (`ecran` : sa hauteur).
+pub fn defiler(ui: &Ui, ecran: f32) {
+    use egui::style::ScrollAnimation;
+    let Some(d) = ui.data_mut(|m| m.remove_temp::<Defile>(egui::Id::unique("defiler"))) else { return };
+    let (dy, anim) = match d {
+        Defile::Points(p) => (p, ui.style().scroll_animation),
+        Defile::Ecrans(n) => (n * ecran * 0.9, ui.style().scroll_animation),
+        Defile::Bout(fin) => (if fin { 1e7 } else { -1e7 }, ScrollAnimation::none()),
+    };
+    ui.scroll_with_delta_animation(vec2(0.0, -dy), anim);
+}
+
 /// + − 0 1 : zoom d'une image (0 ajusté, 1 = 100 %).
 fn zoom_clavier(v: &mut ImgV, pressed: &dyn Fn(Key) -> bool) {
     if pressed(Key::Plus) || pressed(Key::Equals) {
@@ -2713,6 +3099,12 @@ fn zoom_clavier(v: &mut ImgV, pressed: &dyn Fn(Key) -> bool) {
     if pressed(Key::Num1) {
         v.zoom = Some(1.0);
     }
+}
+
+/// Fil de préparation : passe après tout le reste.
+fn priorite_basse() {
+    use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
+    let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
 }
 
 fn now_secs() -> u64 {
@@ -2819,6 +3211,13 @@ impl App {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         a.edit_image("Pivoter à droite");
+        for _ in 0..1000 {
+            a.tick(ctx);
+            if a.tabs.iter().all(|t| !matches!(&t.view, View::Image(v) if v.calcul.is_some())) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
         a.save_current(false);
         let _ = a.wait_job();
         let dims = image::image_dimensions(dir.join("i (modifié).png")).ok();
@@ -2942,6 +3341,7 @@ mod tests {
     fn attendre(a: &mut App, ctx: &egui::Context, f: impl Fn(&View) -> bool) {
         for _ in 0..500 {
             a.tick(ctx);
+            a.charger_images();
             if a.tabs.get(a.active).is_some_and(|t| f(&t.view)) {
                 return;
             }

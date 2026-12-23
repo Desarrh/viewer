@@ -5,8 +5,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use windows::Data::Pdf::{PdfDocument, PdfPageRenderOptions};
-use windows::Storage::StorageFile;
-use windows::Storage::Streams::{DataReader, InMemoryRandomAccessStream};
+use windows::Storage::Streams::{DataReader, IRandomAccessStream, InMemoryRandomAccessStream};
+use windows::Win32::System::WinRT::CreateRandomAccessStreamOnFile;
 use windows::core::{HSTRING, Interface};
 
 pub enum Msg {
@@ -19,7 +19,8 @@ pub enum Msg {
 }
 
 pub struct PdfWorker {
-    pub req: Sender<(u32, u32)>,
+    /// Pages voulues (page, largeur en pixels), la première d'abord
+    pub req: Sender<Vec<(u32, u32)>>,
     pub rx: Receiver<Msg>,
     /// Teinte de lecture des prochaines pages (`TEINTES`)
     pub teinte: Arc<AtomicU8>,
@@ -53,7 +54,7 @@ pub fn sommaire(path: &str) -> Vec<(usize, String, u32)> {
 pub fn open(path: &str, wake: Arc<dyn Fn() + Send + Sync>, teinte: u8) -> PdfWorker {
     let teinte = Arc::new(AtomicU8::new(teinte));
     let t2 = teinte.clone();
-    let (req_tx, req_rx) = channel::<(u32, u32)>();
+    let (req_tx, req_rx) = channel::<Vec<(u32, u32)>>();
     let (tx, rx) = channel();
     let path = path.to_string();
     std::thread::spawn(move || {
@@ -72,18 +73,18 @@ pub fn open(path: &str, wake: Arc<dyn Fn() + Send + Sync>, teinte: u8) -> PdfWor
             .collect();
         let _ = tx.send(Msg::Opened { pages, sizes });
         wake();
-        // Au plus les 8 demandes les plus récentes, la plus récente d'abord (défilement rapide :
-        // les pages déjà quittées ne sont pas rendues). Les autres sont rendues à l'app.
+        // Au plus 8 demandes : le dernier lot d'abord, du haut vers le bas (défilement rapide : les
+        // pages déjà quittées ne sont pas rendues). Les autres sont rendues à l'app.
         let mut queue: Vec<(u32, u32)> = Vec::new();
         loop {
             if queue.is_empty() {
                 match req_rx.recv() {
-                    Ok(r) => queue.push(r),
+                    Ok(r) => queue.extend(r.into_iter().rev()),
                     Err(_) => break,
                 }
             }
             while let Ok(r) = req_rx.try_recv() {
-                queue.push(r);
+                queue.extend(r.into_iter().rev());
             }
             if queue.len() > 8 {
                 for (index, width) in queue.drain(..queue.len() - 8) {
@@ -110,9 +111,14 @@ pub fn open(path: &str, wake: Arc<dyn Fn() + Send + Sync>, teinte: u8) -> PdfWor
 fn load(path: &str) -> windows::core::Result<PdfDocument> {
     // WinRT exige un chemin absolu avec des « \ ».
     let abs = std::path::absolute(path).map(|p| p.to_string_lossy().replace('/', "\\")).unwrap_or_else(|_| path.replace('/', "\\"));
-    let file = StorageFile::GetFileFromPathAsync(&HSTRING::from(abs))?.join()?;
-    PdfDocument::LoadFromFileAsync(&file)?.join()
+    // Pas de `StorageFile` : il demande à Windows ses dossiers, et si le pilote graphique se charge
+    // au même moment (une vidéo ouverte avec le PDF), les deux s'attendent pour toujours.
+    let flux: IRandomAccessStream = unsafe { CreateRandomAccessStreamOnFile(&HSTRING::from(abs), 0)? }; // 0 : lecture
+    PdfDocument::LoadFromStreamAsync(&flux)?.join()
 }
+
+/// Encodeur BMP de Windows (`BitmapEncoder::BmpEncoderId`).
+const BMP: windows::core::GUID = windows::core::GUID::from_u128(0x69be8bb4_d66d_47c8_865a_ed1589433782);
 
 pub fn render(doc: &PdfDocument, index: u32, width: u32) -> Result<image::RgbaImage, String> {
     let r = || -> windows::core::Result<Vec<u8>> {
@@ -120,6 +126,7 @@ pub fn render(doc: &PdfDocument, index: u32, width: u32) -> Result<image::RgbaIm
         let stream = InMemoryRandomAccessStream::new()?;
         let opts = PdfPageRenderOptions::new()?;
         opts.SetDestinationWidth(width)?;
+        opts.SetBitmapEncoderId(BMP)?; // sans compression : le PNG coûtait 10 ms de décodage par page
         page.RenderWithOptionsToStreamAsync(&stream, &opts)?.join()?;
         let size = stream.Size()? as u32;
         let input = stream.GetInputStreamAt(0)?;
@@ -149,17 +156,17 @@ pub fn page_texts(path: &str) -> Result<Vec<String>, String> {
         .collect())
 }
 
-/// Exporte toutes les pages en PNG (dossier à côté du PDF).
-pub fn export_pngs(path: &str, out_dir: &std::path::Path, width: u32, progress: &dyn Fn(f32)) -> Result<usize, String> {
+/// Exporte toutes les pages dans `out_dir` (« page-001.png ») avec `ecrire`.
+pub fn exporter(path: &str, out_dir: &std::path::Path, width: u32, ext: &str, ecrire: &dyn Fn(&image::RgbaImage, &std::path::Path) -> Result<(), String>, progress: &dyn Fn(f32)) -> Result<(), String> {
     let doc = load(path).map_err(|e| crate::convert::message(&e))?;
     let n = doc.PageCount().map_err(|e| crate::convert::message(&e))?;
     std::fs::create_dir_all(out_dir).map_err(|e| e.to_string())?;
     for i in 0..n {
         let img = render(&doc, i, width)?;
-        img.save(out_dir.join(format!("page-{:03}.png", i + 1))).map_err(|e| e.to_string())?;
+        ecrire(&img, &out_dir.join(format!("page-{:03}.{ext}", i + 1)))?;
         progress((i + 1) as f32 / n as f32);
     }
-    Ok(n as usize)
+    Ok(())
 }
 
 #[cfg(test)]

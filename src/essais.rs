@@ -38,6 +38,7 @@ struct Banc {
 impl Banc {
     fn new(fichiers: Vec<PathBuf>) -> Banc {
         socle::i18n::init(&[("en", include_str!("../lang/en.txt"))], "fr");
+        crate::media::init_thread(); // comme la fenêtre : sans COM, aucune vidéo ne s'ouvre
         let ctx = egui::Context::default();
         let mut a = App::new(&ctx, Settings::default());
         a.open_paths(&ctx, fichiers);
@@ -94,6 +95,11 @@ impl Banc {
     }
     fn pleine(&mut self) {
         assert!(self.jusqu_a(|a| matches!(&a.tabs[a.active].view, View::Image(v) if v.full)), "image pas chargée");
+    }
+    /// Retouche l'image affichée et attend le résultat.
+    fn retouche(&mut self, nom: &str) {
+        self.a.edit_image(nom);
+        assert!(self.jusqu_a(|a| !matches!(&a.tabs[a.active].view, View::Image(v) if v.calcul.is_some())));
     }
     fn nom(&self) -> String {
         self.a.tabs[self.a.active].name()
@@ -158,7 +164,7 @@ fn d02_photo_prise_en_hauteur() {
     assert!(rouge(v.img.get_pixel(35, 5)) && !rouge(v.img.get_pixel(5, 5)));
     // convertie ou retouchée : droite, et plus tournée une seconde fois
     let o = convertir(&d.f("a.jpg"), Target::Jpg).unwrap().remove(0);
-    b.a.edit_image("Miroir vertical");
+    b.retouche("Miroir vertical");
     b.a.save_current(false);
     assert!(b.jusqu_a(|a| a.jobs_finis()));
     for f in [o, d.f("a (modifié).jpg")] {
@@ -179,7 +185,7 @@ fn d03_raccourcis_coupes_derriere_une_fenetre() {
     png(&d.f("b.png"), 40, 30);
     let mut b = Banc::new(vec![d.f("a.png")]);
     b.pleine();
-    let retouches = |b: &Banc| if let View::Image(v) = &b.a.tabs[0].view { v.history.len() } else { 0 };
+    let retouches = |b: &Banc| if let View::Image(v) = &b.a.tabs[0].view { v.history.len() + v.attente.len() + usize::from(v.calcul.is_some()) } else { 0 };
     for fenetre in ["reglages", "infos", "lot"] {
         match fenetre {
             "reglages" => b.a.reglages = true,
@@ -205,13 +211,13 @@ fn d05_copie_enregistree_n_est_plus_a_enregistrer() {
     png(&d.f("b.png"), 40, 30);
     let mut b = Banc::new(vec![d.f("a.png")]);
     b.pleine();
-    b.a.edit_image("Pivoter à droite");
+    b.a.edit_image("Pivoter à droite"); // enregistrée dès que la retouche est calculée
     assert!(b.a.tabs[0].dirty());
     b.a.save_current(false);
     assert!(b.jusqu_a(|a| !a.tabs[0].dirty()), "copie faite : rien à enregistrer");
     // annuler puis retoucher : de nouveau à enregistrer
     b.a.undo_image();
-    b.a.edit_image("Miroir vertical");
+    b.retouche("Miroir vertical");
     assert!(b.jusqu_a(|a| a.tabs[0].dirty()));
     b.a.save_current(false);
     assert!(b.jusqu_a(|a| !a.tabs[0].dirty()));
@@ -250,21 +256,17 @@ fn d10_travail_en_cours() {
     let d = Dossier::new("d10");
     std::fs::write(d.f("a.txt"), "x").unwrap();
     let mut b = Banc::new(vec![d.f("a.txt")]);
-    b.a.start_job("lent".into(), |_| {
-        std::thread::sleep(std::time::Duration::from_millis(400));
+    let (fini, attend) = std::sync::mpsc::channel::<()>();
+    b.a.start_job("lent".into(), move |_| {
+        let _ = attend.recv();
         Ok(vec!["lent.mp4".into()])
     });
     assert!(!b.a.quit_ok(), "quitter prévient");
     b.a.start_job("court".into(), |_| Ok(vec!["court.png".into()]));
-    let mut vus = Vec::new();
-    for _ in 0..100 {
-        b.image(vec![]);
-        if let Some(p) = b.a.last_out.first().filter(|p| !vus.contains(*p)) {
-            vus.push(p.clone());
-        }
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
-    assert_eq!(vus.len(), 2, "chaque résultat arrive : {vus:?}");
+    let arrive = |b: &mut Banc, n: &str| b.jusqu_a(|a| a.last_out.first().is_some_and(|p| p.ends_with(n)));
+    assert!(arrive(&mut b, "court.png"), "le court n'attend pas le lent");
+    fini.send(()).unwrap();
+    assert!(arrive(&mut b, "lent.mp4"));
 }
 
 #[test]
@@ -320,7 +322,7 @@ fn d13_image_de_word_lue_une_fois() {
     let d = Dossier::new("d13");
     docx(&d.f("a.docx"), &"<w:p><w:r><a:blip r:embed=\"rId1\"/></w:r></w:p>".repeat(60), Some(&vec![7u8; 1 << 20]));
     let b = docx::parse(&d.f("a.docx").to_string_lossy()).unwrap();
-    let mut adr: Vec<usize> = b.iter().filter_map(|x| if let Block::Image(i) = x { Some(i.as_ptr() as usize) } else { None }).collect();
+    let mut adr: Vec<usize> = b.iter().filter_map(|x| if let crate::docx::Block::Image(i) = x { Some(i.as_ptr() as usize) } else { None }).collect();
     assert_eq!(adr.len(), 60);
     adr.sort();
     adr.dedup();
@@ -336,7 +338,7 @@ fn d14_retouche_d_un_format_non_ecrit() {
     std::fs::write(d.f("photo.tga"), &t).unwrap();
     let mut b = Banc::new(vec![d.f("photo.tga")]);
     b.pleine();
-    b.a.edit_image("Pivoter à droite");
+    b.retouche("Pivoter à droite");
     b.a.save_current(false);
     b.a.save_current(true); // remplacer : refusé, l'original reste un TGA
     b.jusqu_a(|a| a.jobs_finis());
@@ -352,7 +354,7 @@ fn d15_gif_anime_et_infos_gardes() {
     convert::write_gif(&d.f("a.gif"), &images, 10.0, &|_| {}).unwrap();
     let mut b = Banc::new(vec![d.f("a.gif")]);
     b.pleine();
-    b.a.edit_image("Pivoter à droite");
+    b.retouche("Pivoter à droite");
     b.a.save_current(false);
     assert!(b.jusqu_a(|a| a.jobs_finis()));
     let n = load_gif(&d.f("a (modifié).gif"));
@@ -397,11 +399,11 @@ fn d18_avertissement_a_chaque_fois() {
     png(&d.f("a.png"), 40, 30);
     let mut b = Banc::new(vec![d.f("a.png")]);
     b.pleine();
-    b.a.edit_image("Pivoter à droite");
+    b.retouche("Pivoter à droite");
     assert!(!b.a.quit_ok());
     b.a.undo_image();
     b.image(vec![]);
-    b.a.edit_image("Pivoter à droite");
+    b.retouche("Pivoter à droite");
     b.image(vec![]);
     assert!(!b.a.quit_ok(), "nouvelle retouche, nouvel avertissement");
     assert!(b.a.quit_ok(), "le second essai ferme");
@@ -409,7 +411,7 @@ fn d18_avertissement_a_chaque_fois() {
     b.a.close(0);
     b.a.undo_image();
     b.image(vec![]);
-    b.a.edit_image("Pivoter à droite");
+    b.retouche("Pivoter à droite");
     b.image(vec![]);
     b.a.close(0);
     assert!(b.a.has_tabs());
@@ -502,7 +504,7 @@ fn d04_nette_a_cent_pour_cent() {
     b.touche(Key::Num1, Modifiers::NONE);
     assert!(b.jusqu_a(net), "partie visible en pleine définition");
     // et après une retouche
-    b.a.edit_image("Miroir horizontal");
+    b.retouche("Miroir horizontal");
     b.touche(Key::Num1, Modifiers::NONE);
     assert!(b.jusqu_a(net));
 }
@@ -582,7 +584,7 @@ fn d15_exif_et_couleurs_gardes() {
     // copie retouchée : pareil ; original remplacé : la position aussi
     let mut banc = Banc::new(vec![d.f("a.jpg")]);
     banc.pleine();
-    banc.a.edit_image("Pivoter à droite");
+    banc.retouche("Pivoter à droite");
     banc.a.save_current(false);
     assert!(banc.jusqu_a(|a| a.jobs_finis()));
     let f = lire(&d.f("a (modifié).jpg"));
@@ -647,4 +649,295 @@ fn fermeture_imposee_garde_le_texte() {
     assert!(b.a.want_exit);
     assert_eq!(std::fs::read_to_string(d.f("a (modifié).txt")).unwrap(), "avant, et après");
     assert_eq!(std::fs::read_to_string(d.f("a.txt")).unwrap(), "avant");
+}
+
+// ---------------------------------------------------------------------------
+// Optimisations : ce qui est fait d'avance ou à part donne le même résultat
+
+fn img(a: &App, i: usize) -> &ImgV {
+    if let View::Image(v) = &a.tabs[i].view { v } else { panic!("image attendue") }
+}
+
+#[test]
+fn o01_image_suivante_prete() {
+    let d = Dossier::new("o01");
+    for (i, n) in ["a.png", "b.png", "c.png"].iter().enumerate() {
+        png(&d.f(n), 40 + i as u32, 30);
+    }
+    let mut b = Banc::new(vec![d.f("a.png")]);
+    assert!(b.jusqu_a(|a| a.avance.iter().any(|v| v.0.ends_with("b.png") && v.2.full)));
+    b.image(vec![Event::Key { key: Key::ArrowRight, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE }]);
+    assert!(b.nom() == "b.png" && img(&b.a, 0).full && img(&b.a, 0).dims().0 == 41, "affichée sans attendre");
+    // celle qu'on quitte reste prête, sauf si son fichier a changé
+    assert!(b.a.avance.iter().any(|v| v.0.ends_with("a.png") && v.2.full));
+    png(&d.f("a.png"), 77, 30);
+    b.image(vec![Event::Key { key: Key::ArrowLeft, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE }]);
+    b.pleine();
+    assert_eq!((b.nom().as_str(), img(&b.a, 0).dims().0), ("a.png", 77));
+    assert!(b.a.avance.len() <= 2);
+}
+
+#[test]
+fn o01_image_suivante_abimee() {
+    let d = Dossier::new("o01b");
+    png(&d.f("a.png"), 40, 30);
+    std::fs::write(d.f("b.png"), b"\x89PNG\r\n\x1a\nabime").unwrap();
+    let mut b = Banc::new(vec![d.f("a.png")]);
+    assert!(b.jusqu_a(|a| a.avance.iter().any(|v| v.2.illisible)));
+    b.a.neighbour(&b.ctx.clone(), 1);
+    assert!(b.jusqu_a(|a| matches!(a.tabs[0].view, View::Error(_))), "l'erreur se voit en y arrivant");
+}
+
+#[test]
+fn o04_seul_l_onglet_regarde_est_decode() {
+    let d = Dossier::new("o04");
+    let f: Vec<PathBuf> = (0..5).map(|i| d.f(&format!("{i}.png"))).collect();
+    f.iter().for_each(|p| png(p, 40, 30));
+    let mut b = Banc::new(f);
+    b.pleine();
+    assert_eq!((0..5).map(|i| img(&b.a, i).full).collect::<Vec<_>>(), [false, false, false, false, true]);
+    b.a.active = 1;
+    b.pleine();
+    b.retouche("Pivoter à droite");
+    b.a.active = 4;
+    b.image(vec![]);
+    assert!(img(&b.a, 1).full && img(&b.a, 1).dims() == (30, 40), "une image retouchée n'est jamais rendue");
+}
+
+#[test]
+fn o06_retouches_a_la_suite() {
+    let d = Dossier::new("o06");
+    png(&d.f("a.png"), 40, 30);
+    let mut b = Banc::new(vec![d.f("a.png")]);
+    b.pleine();
+    let depart = img(&b.a, 0).img.clone();
+    b.a.edit_image("Pivoter à droite");
+    b.a.edit_image("Pivoter à droite");
+    b.a.edit_image("Miroir vertical");
+    b.a.undo_image(); // celle-ci attendait encore : elle est abandonnée
+    assert!(b.jusqu_a(|a| img(a, 0).history.len() == 2 && img(a, 0).calcul.is_none()));
+    assert_eq!(*img(&b.a, 0).img, image::imageops::rotate180(&*depart));
+    b.a.undo_image();
+    b.a.undo_image();
+    assert_eq!(img(&b.a, 0).img, depart);
+}
+
+#[test]
+fn o03_recherche_gardee_puis_refaite() {
+    let d = Dossier::new("o03");
+    std::fs::write(d.f("a.txt"), "un abc\ndeux\ntrois abc\n").unwrap();
+    let mut b = Banc::new(vec![d.f("a.txt")]);
+    if let View::Text(t) = &mut b.a.tabs[0].view {
+        t.ed.open_find();
+        t.ed.find = "abc".into();
+    }
+    let compte = |v: Vec<(String, Rect)>, n: &str| v.iter().any(|t| t.0 == n);
+    b.image(vec![]);
+    b.image(vec![]);
+    assert!(compte(b.image(vec![]), "1 / 2"));
+    if let View::Text(t) = &mut b.a.tabs[0].view {
+        t.text.push_str("abc encore\n");
+    }
+    b.image(vec![]);
+    assert!(compte(b.image(vec![]), "1 / 3"));
+    let v = b.image(vec![]);
+    assert!(["1", "2", "3", "4", "5"].iter().all(|n| v.iter().any(|t| t.0 == *n)), "numéros de ligne");
+}
+
+#[test]
+fn o12_pages_de_haut_en_bas() {
+    let d = Dossier::new("o12");
+    let texte = "ligne\n".repeat(400);
+    std::fs::write(d.f("a.txt"), &texte).unwrap();
+    let p = convertir(&d.f("a.txt"), Target::Pdf).unwrap().remove(0);
+    let w = crate::pdf::open(&p.to_string_lossy(), Arc::new(|| {}), 0);
+    assert!(matches!(w.rx.recv(), Ok(crate::pdf::Msg::Opened { pages, .. }) if pages >= 4));
+    w.req.send((0..4).map(|i| (i, 96)).collect()).unwrap();
+    let ordre: Vec<u32> = (0..4).map(|_| if let Ok(crate::pdf::Msg::Page { index, .. }) = w.rx.recv() { index } else { 99 }).collect();
+    assert_eq!(ordre, [0, 1, 2, 3]);
+}
+
+// ---------------------------------------------------------------------------
+// Confort
+
+/// Document Word de 60 paragraphes ; « cerise » au 50e, coupée par une mise en forme.
+fn word(p: &Path) {
+    use std::io::Write;
+    let mut corps = String::new();
+    for i in 0..60 {
+        corps += &if i == 50 { "<w:p><w:r><w:t>une ceri</w:t></w:r><w:r><w:rPr><w:b/></w:rPr><w:t>se rouge</w:t></w:r></w:p>".to_string() } else { format!("<w:p><w:r><w:t>paragraphe {i}</w:t></w:r></w:p>") };
+    }
+    let mut z = zip::ZipWriter::new(std::fs::File::create(p).unwrap());
+    z.start_file("word/document.xml", zip::write::SimpleFileOptions::default()).unwrap();
+    write!(z, "<w:document xmlns:w=\"w\"><w:body>{corps}</w:body></w:document>").unwrap();
+    z.finish().unwrap();
+}
+
+fn haut_de(v: &[(String, Rect)], t: &str) -> Option<f32> {
+    v.iter().find(|x| x.0 == t).map(|x| x.1.top())
+}
+
+#[test]
+fn q01_defiler_au_clavier() {
+    let d = Dossier::new("q01");
+    word(&d.f("a.docx"));
+    std::fs::write(d.f("b.md"), (0..80).map(|i| format!("paragraphe {i}\n\n")).collect::<String>()).unwrap();
+    for f in ["a.docx", "b.md"] {
+        let mut b = Banc::new(vec![d.f(f)]);
+        assert!(b.jusqu_a(|a| !matches!(a.tabs[0].view, View::DocxLoading(_))));
+        let attendre = |b: &mut Banc| (0..60).map(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(8));
+            b.image(vec![])
+        }).last().unwrap();
+        let depart = haut_de(&attendre(&mut b), "paragraphe 3").unwrap();
+        b.touche(Key::ArrowDown, Modifiers::NONE);
+        let bas = haut_de(&attendre(&mut b), "paragraphe 3").unwrap();
+        assert!((depart - bas - 60.0).abs() < 2.0, "{f} ↓ : {depart} → {bas}");
+        b.touche(Key::PageDown, Modifiers::NONE);
+        let v = attendre(&mut b);
+        assert_eq!(b.nom(), f, "PgSuiv reste dans le document");
+        assert_eq!(haut_de(&v, "paragraphe 3"), None);
+        b.touche(Key::End, Modifiers::NONE);
+        let fin = if f == "b.md" { "paragraphe 79" } else { "paragraphe 59" };
+        assert!(haut_de(&attendre(&mut b), fin).is_some(), "{f} Fin");
+        b.touche(Key::Home, Modifiers::NONE);
+        assert!(haut_de(&attendre(&mut b), "paragraphe 0").is_some(), "{f} Début");
+        b.touche(Key::PageDown, Modifiers::CTRL);
+        assert_ne!(b.nom(), f, "Ctrl+PgSuiv change de fichier");
+    }
+}
+
+#[test]
+fn q02_arreter_une_conversion() {
+    let Some(v) = video() else { return };
+    let d = Dossier::new("q02");
+    std::fs::copy(v, d.f("a.mp4")).unwrap();
+    let mut b = Banc::new(vec![d.f("a.mp4")]);
+    b.a.start_convert(Target::Mp4, vec![0]);
+    assert!(b.jusqu_a(|a| f32::from_bits(a.jobs[0].progress.load(Ordering::Relaxed)) > 0.0));
+    b.a.run_command(&b.ctx.clone(), "arreter");
+    assert!(b.jusqu_a(|a| a.jobs_finis()));
+    assert_eq!(d.noms(), ["a.mp4"], "rien d'incomplet ne reste");
+}
+
+#[test]
+fn q03_zoom_vers_la_souris() {
+    let d = Dossier::new("q03");
+    png(&d.f("a.png"), 1600, 1000);
+    let mut b = Banc::new(vec![d.f("a.png")]);
+    b.pleine();
+    b.a.s.molette_zoom = true;
+    b.image(vec![]);
+    let place = |b: &Banc| img(&b.a, 0).geste.0;
+    let (r, q) = (place(&b), pos2(300.0, 200.0));
+    let dans = |r: Rect| (q - r.min) / r.size();
+    let avant = dans(r);
+    b.image(vec![Event::PointerMoved(q)]);
+    b.image(vec![Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: vec2(0.0, 300.0), phase: egui::TouchPhase::Move, modifiers: Modifiers::NONE, source: egui::MouseWheelSource::Wheel }]);
+    assert!(b.jusqu_a(|a| img(a, 0).geste.0.width() > r.width() * 1.5), "agrandie : {:?}", place(&b));
+    // tant qu'elle tient dans la fenêtre, l'image reste centrée : le point glisse un peu (0,046 au plus)
+    assert!((dans(place(&b)) - avant).length() < 0.06, "{avant:?} → {:?}", dans(place(&b)));
+}
+
+#[test]
+fn q04_copier_l_image() {
+    let d = Dossier::new("q04");
+    png(&d.f("a.png"), 40, 30);
+    let mut b = Banc::new(vec![d.f("a.png")]);
+    b.pleine();
+    b.image(vec![Event::Copy]);
+    assert!(b.jusqu_a(|a| a.copie.is_none() && a.toasts.current().is_some()));
+    assert!(b.image(vec![]).iter().any(|t| t.0.contains("Image copiée")));
+}
+
+#[test]
+fn q05_recents_par_dossier() {
+    let (d, e) = (Dossier::new("q05"), Dossier::new("q05b"));
+    (0..6).for_each(|i| png(&d.f(&format!("{i}.png")), 20, 20));
+    std::fs::write(e.f("note.txt"), "x").unwrap();
+    let mut b = Banc::new(vec![e.f("note.txt"), d.f("0.png")]);
+    for _ in 0..4 {
+        b.a.neighbour(&b.ctx.clone(), 1);
+    }
+    let noms: Vec<String> = b.a.s.recents.iter().map(|r| r.rsplit('\\').next().unwrap().to_string()).collect();
+    assert_eq!(noms, ["4.png", "note.txt"]);
+}
+
+#[test]
+fn q06_rouvrir_l_onglet() {
+    let d = Dossier::new("q06");
+    ["a", "b"].iter().for_each(|n| std::fs::write(d.f(&format!("{n}.txt")), n).unwrap());
+    let mut b = Banc::new(vec![d.f("a.txt"), d.f("b.txt")]);
+    b.a.close(1);
+    b.a.close(0);
+    std::fs::remove_file(d.f("a.txt")).unwrap(); // disparu entre-temps : sauté
+    b.touche(Key::T, Modifiers { shift: true, command: true, ..Modifiers::CTRL });
+    assert_eq!((b.a.tabs.len(), b.nom().as_str()), (1, "b.txt"));
+}
+
+#[test]
+fn q07_chercher_dans_word() {
+    let d = Dossier::new("q07");
+    word(&d.f("a.docx"));
+    let mut b = Banc::new(vec![d.f("a.docx")]);
+    assert!(b.jusqu_a(|a| matches!(a.tabs[0].view, View::Docx(_))));
+    b.touche(Key::F, Modifiers::CTRL);
+    b.image(vec![Event::Text("cerise".into())]);
+    let v = (0..60).map(|_| {
+        std::thread::sleep(std::time::Duration::from_millis(8));
+        b.image(vec![])
+    }).last().unwrap();
+    assert!(v.iter().any(|t| t.0 == "1 / 1"), "un paragraphe, même si le mot est coupé");
+    assert!(haut_de(&v, "une cerise rouge").is_some(), "montré à l'écran");
+}
+
+#[test]
+fn q08_date_et_appareil() {
+    let d = Dossier::new("q08");
+    let mut j = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new(&mut j).encode_image(&image::RgbImage::new(40, 30)).unwrap();
+    let exif = [&b"Exif\0\0"[..], &crate::meta::tests::exif_complet(1)].concat();
+    j.splice(2..2, [&[0xFF, 0xE1][..], &(exif.len() as u16 + 2).to_be_bytes(), &exif].concat());
+    std::fs::write(d.f("a.jpg"), &j).unwrap();
+    let vu = crate::meta::analyse(&j).unwrap();
+    let mut b = Banc::new(vec![d.f("a.jpg")]);
+    b.pleine();
+    b.a.ouvrir_volet(sobre::Volet::Infos);
+    assert!(b.jusqu_a(|a| img(a, 0).prise.is_some()));
+    let v = b.image(vec![]);
+    let r = super::ui::date_exif;
+    assert_eq!((r("2026:06:14 18:42:10").as_deref(), r("0000:00:00 00:00:00"), r("date de modification")), (Some("14/06/2026 18:42"), None, None));
+    for attendu in [r(&vu.date.unwrap()).unwrap(), vu.camera.unwrap()] {
+        assert!(v.iter().any(|t| t.0 == attendu), "{attendu} absent");
+    }
+}
+
+/// Un PDF ouvert ne retient pas son fichier : on peut l'écrire, le renommer, le supprimer.
+#[test]
+fn pdf_ouvert_reste_libre() {
+    let d = Dossier::new("pdflibre");
+    std::fs::write(d.f("a.txt"), "bonjour").unwrap();
+    let p = convertir(&d.f("a.txt"), Target::Pdf).unwrap().remove(0);
+    let w = crate::pdf::open(&p.to_string_lossy(), Arc::new(|| {}), 0);
+    assert!(matches!(w.rx.recv(), Ok(crate::pdf::Msg::Opened { pages: 1, .. })));
+    std::fs::OpenOptions::new().append(true).open(&p).unwrap();
+    std::fs::rename(&p, d.f("b.pdf")).unwrap();
+    w.req.send(vec![(0, 200)]).unwrap();
+    assert!(matches!(w.rx.recv(), Ok(crate::pdf::Msg::Page { index: 0, .. })), "toujours lisible");
+    std::fs::remove_file(d.f("b.pdf")).unwrap();
+}
+
+/// L'encodeur de la carte graphique ne plante pas quand on arrête, quel que soit le moment.
+#[test]
+fn arrets_repetes() {
+    let Some(v) = video() else { return };
+    let d = Dossier::new("arrets");
+    crate::media::init_thread();
+    let src = Source { out_dir: Some(d.0.clone()), duration: 8.0, ..source(&v) };
+    for i in 0..5 {
+        let seuil = i as f32 * 0.12;
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| convert::run(&src, Target::Mp4, &Opts { mp4_height: 360, ..Opts::default() }, &|f| if f >= seuil { convert::arreter() })));
+        assert!(r.is_err_and(|e| e.is::<convert::Annule>()));
+        assert_eq!(d.noms(), Vec::<String>::new());
+    }
 }

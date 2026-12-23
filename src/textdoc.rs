@@ -131,6 +131,12 @@ pub fn encode(text: &str, enc: Enc, eol: Eol) -> Result<Vec<u8>, String> {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Stamp(Option<std::time::SystemTime>, u64);
 
+impl Stamp {
+    pub fn new(date: Option<std::time::SystemTime>, taille: u64) -> Stamp {
+        Stamp(date, taille)
+    }
+}
+
 pub fn stamp(p: &std::path::Path) -> Option<Stamp> {
     let m = std::fs::metadata(p).ok()?;
     Some(Stamp(m.modified().ok(), m.len()))

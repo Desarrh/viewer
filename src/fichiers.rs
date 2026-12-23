@@ -119,7 +119,7 @@ impl App {
 
     /// Ctrl+Z : la dernière retouche de l'image, sinon la dernière suppression ou le dernier renommage.
     pub(super) fn annuler(&mut self) {
-        if matches!(self.tabs.get(self.active).map(|t| &t.view), Some(View::Image(v)) if !v.undo.is_empty()) {
+        if matches!(self.tabs.get(self.active).map(|t| &t.view), Some(View::Image(v)) if !v.undo.is_empty() || v.calcul.is_some()) {
             self.undo_image();
         } else {
             self.annuler_fichier();
@@ -190,7 +190,10 @@ impl App {
                 let tab = self.load(ctx, bon.clone(), lecture);
                 self.tabs[i] = tab;
             } else {
-                (self.tabs[i].path, self.tabs[i].nb) = (bon.clone(), None);
+                self.tabs[i].path = bon.clone();
+                if let View::Image(v) = &mut self.tabs[i].view {
+                    v.src = ImgSrc::Fichier(bon.clone());
+                }
             }
         }
         match err {

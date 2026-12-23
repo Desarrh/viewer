@@ -20,6 +20,10 @@ impl App {
         let f = tr!("Fichier");
         v.push(Command::new("open", tr!("Ouvrir…")).group(f).keys(self.touche("ouvrir")).icon(Icon::Open));
         v.push(Command::new("close", tr!("Fermer l'onglet")).group(f).keys(self.touche("fermer")).icon(Icon::Close).enabled(has));
+        v.push(Command::new("rouvrir", tr!("Rouvrir l'onglet fermé")).group(f).keys(self.touche("rouvrir")).icon(Icon::Undo).enabled(!self.fermes.is_empty()));
+        if self.jobs.iter().any(|j| j.apres == Apres::Sortie) {
+            v.push(Command::new("arreter", tr!("Arrêter la conversion")).group(f).icon(Icon::Close));
+        }
         v.push(Command::new("next", tr!("Fichier suivant")).group(f).keys("PgSuiv").icon(Icon::Next).enabled(has));
         v.push(Command::new("prev", tr!("Fichier précédent")).group(f).keys("PgPréc").icon(Icon::Back).enabled(has));
         v.push(Command::new("supprimer", tr!("Supprimer")).group(f).keys(self.touche("supprimer")).icon(Icon::Trash).enabled(has));
@@ -39,6 +43,7 @@ impl App {
         v.push(Command::new("volet", tr!("Volet")).group(g).keys(self.touche("volet")).icon(Icon::Panel).enabled(has));
         v.push(Command::new("clean", tr!("Vue épurée")).group(g).keys(self.touche("epuree")).icon(Icon::Clean).enabled(has));
         v.push(Command::new("full", tr!("Plein écran")).group(g).keys(self.touche("plein")).icon(Icon::Fullscreen).enabled(has));
+        v.push(Command::new("dessus", if self.dessus { tr!("Ne plus garder au-dessus") } else { tr!("Garder au-dessus") }).group(g).icon(Icon::Pin));
         v.push(Command::new("reglages", tr!("Réglages…")).group(g).icon(Icon::Settings));
         v.push(Command::new("help", tr!("Raccourcis")).group(g).keys("F1").icon(Icon::Keyboard));
         match kind {
@@ -52,6 +57,7 @@ impl App {
                 v.push(Command::new("crop", tr!("Rogner")).group(g).icon(Icon::Crop));
                 v.push(Command::new("img:Réduire 50 %", tr!("Réduire 50 %")).group(g));
                 v.push(Command::new("img:Limiter à 1920 px", tr!("Max 1920 px")).group(g));
+                v.push(Command::new("copier", tr!("Copier l'image")).group(g).keys("Ctrl+C").icon(Icon::Copy));
                 v.push(Command::new("infos", tr!("Supprimer GPS et infos…")).group(g).icon(Icon::Shield));
                 v.push(Command::new("undo", tr!("Annuler")).group(g).keys(self.touche("annuler")).icon(Icon::Undo));
                 v.push(Command::new("savecopy", tr!("Enregistrer une copie")).group(g).keys("Ctrl+S").icon(Icon::Save));
@@ -65,6 +71,7 @@ impl App {
                     v.push(Command::new(format!("teinte:{i}"), lab).group(g).icon(ic).enabled(self.s.pdf_teinte as usize != i));
                 }
             }
+            Some(Kind::Docx) => v.push(Command::new("chercher", tr!("Rechercher")).group("Word").keys("Ctrl+F").icon(Icon::Search)),
             Some(Kind::Text) => {
                 v.push(Command::new("save", tr!("Enregistrer")).group(tr!("Texte")).keys("Ctrl+S").icon(Icon::Save));
                 v.push(Command::new("savecopy", tr!("Enregistrer une copie")).group(tr!("Texte")).keys("Ctrl+Maj+S"));
@@ -130,6 +137,15 @@ impl App {
                 self.open_paths(ctx, p);
             }
             "close" => self.close(self.active),
+            "rouvrir" => self.rouvrir(ctx),
+            "arreter" => self.arreter_conversions(),
+            "dessus" => self.want_dessus = Some(!self.dessus),
+            "copier" => self.copier_image(),
+            "chercher" => {
+                if let Some(View::Docx(d)) = self.tabs.get_mut(self.active).map(|t| &mut t.view) {
+                    (d.cherche.ouverte, d.cherche.focus) = (true, true);
+                }
+            }
             "next" => self.neighbour(ctx, 1),
             "prev" => self.neighbour(ctx, -1),
             "supprimer" => self.supprimer_fichier(ctx),

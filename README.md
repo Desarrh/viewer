@@ -56,7 +56,8 @@ Results are saved next to the original (never overwritten) and can be **dragged*
 
 - **Clean view**: `Tab` leaves the content alone (the rest comes back when the mouse moves), `F` / F11 full screen. A playing video fills the window; its controls appear on pause or when the mouse moves.
 - **Single instance with tabs**: opening another file adds a tab to the running window (tab names in a line at the top; `Ctrl+Tab`, middle-click closes).
-- **Neighbour files**: `PgUp` / `PgDn` (or ← → on images) open the previous / next file of the folder.
+- **Neighbour files**: `PgUp` / `PgDn` (or ← → on images) open the previous / next file of the folder. The next image is prepared in advance, so it appears at once.
+- **Always on top**: `Ctrl+K` › *Keep on top*.
 - **Resume**: video/audio position and PDF page are remembered; recent files on the home screen.
 - **Batch conversion**: apply a conversion to every open tab of the same type.
 - **Appearance**: dark, light or like Windows; desktop picture, Spotlight, your own image or plain background; glass opacity and blur (socle *habillage*).
@@ -79,12 +80,13 @@ Results are saved next to the original (never overwritten) and can be **dragged*
 | Esc · Space (quick preview) | hide the preview opened with `--apercu` (separate instance that stays ready in the background, ← → open the neighbour file) |
 | C | capture the current video frame |
 | V · G / H | subtitles on/off · subtitle offset −/+ 0.1 s |
-| Ctrl+F · Ctrl+H · Ctrl+G · Ctrl+E | find (with autocomplete: Tab completes) · replace · go to line · Read / Edit switch for Markdown (Ctrl+F also searches PDFs and formatted Markdown) |
+| Ctrl+F · Ctrl+H · Ctrl+G · Ctrl+E | find (with autocomplete: Tab completes) · replace · go to line · Read / Edit switch for Markdown (Ctrl+F also searches PDFs, Word and formatted Markdown) |
 | Speed (Workshop) | click: faster · right click: slower · double click: 1× — elsewhere: 0.5 to 2× in the side panel |
 | Tab · F / F11 | clean view · full screen |
-| Ctrl+O · Ctrl+W · Ctrl+Tab / Ctrl+Shift+Tab | open · close tab · next / previous tab |
+| Ctrl+O · Ctrl+W · Ctrl+Shift+T · Ctrl+Tab / Ctrl+Shift+Tab | open · close tab · reopen the closed tab · next / previous tab |
 | PDF: ← → · + − | previous / next page · zoom |
-| Image: ← → · + − 0 1 | neighbour file · zoom (0 fit, 1 = 100 %) |
+| PDF, Word, Markdown: ↑ ↓ · Space / Shift+Space · PgUp / PgDn · Home / End | scroll by a little · by a screen · to either end (Ctrl+PgUp / PgDn: neighbour file) |
+| Image: ← → · + − 0 1 · Ctrl+C | neighbour file · zoom (0 fit, 1 = 100 %; the wheel alone zooms too if you turn it on in *Settings*) · copy the image |
 | Ctrl+S · Ctrl+Shift+S | text/code: save the file · save a copy — images: save a copy · replace the original |
 | Delete · F2 · Ctrl+Shift+E · Ctrl+Shift+C | move the file to the Recycle Bin and show the next one · rename · show in Files (or Windows Explorer) · copy the path — Ctrl+Z undoes a deletion or a renaming |
 | M | compare two images (← → change the right one) |

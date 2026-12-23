@@ -14,6 +14,10 @@ use std::path::Path;
 /// `progress` est appelé pendant l'attente : une demande d'arrêt déroule la pile et ferme Word.
 pub fn word_export(src: &Path, out: &Path, progress: &dyn Fn(f32)) -> Result<(), String> {
     use std::io::BufRead;
+    // Word est-il inscrit dans Windows ? Sinon, PowerShell met plusieurs secondes à dire non.
+    if unsafe { windows::Win32::System::Com::CLSIDFromProgID(windows::core::w!("Word.Application")) }.is_err() {
+        return Err("Word absent".into());
+    }
     const SCRIPT: &str = "$ErrorActionPreference='Stop'; $avant=@(Get-Process WINWORD -ErrorAction SilentlyContinue | % Id); \
         $w=New-Object -ComObject Word.Application; \
         $n=@(Get-Process WINWORD -ErrorAction SilentlyContinue | % Id | ? { $avant -notcontains $_ }); \

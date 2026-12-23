@@ -207,9 +207,7 @@ impl App {
         }
 
         self.contenu(ui, contenu, kind, epure && chrome, bas.top(), volet == Some(Volet::Extraire), acts);
-        if epure {
-            self.recherche_dessus(ui.ctx(), ec.top() + if chrome { HAUT } else { 0.0 } + 12.0);
-        }
+        self.recherche_dessus(ui.ctx(), epure, ec.top() + if chrome { HAUT } else { 0.0 } + 12.0);
         // vidéo en plein écran : les barres passent devant l'image, sur fond opaque
         let sur_video = epure && video;
         if chrome {
@@ -231,19 +229,26 @@ impl App {
         }
     }
 
-    /// Recherche d'un PDF en plein écran ou en vue épurée : le champ, seul, posé sur la page.
-    fn recherche_dessus(&mut self, ctx: &egui::Context, y: f32) {
+    /// Champ de recherche seul, posé sur la page : document Word, ou PDF en plein écran et en vue
+    /// épurée (sinon il est dans le volet).
+    fn recherche_dessus(&mut self, ctx: &egui::Context, epure: bool, y: f32) {
         let p = self.pal;
         let hist = &mut self.s.search_history;
-        let View::Pdf(v) = &mut self.tabs[self.active].view else { return };
-        if !v.find_open {
+        let v = &mut self.tabs[self.active].view;
+        if !(matches!(v, View::Pdf(v) if v.find_open && epure) || matches!(v, View::Docx(d) if d.cherche.ouverte)) {
             return;
         }
         let a = egui::Area::new(egui::Id::unique("recherche-dessus")).order(egui::Order::Foreground).anchor(Align2::CENTER_TOP, vec2(0.0, y)).show(ctx, |ui| {
             Frame::new().fill(p.popup).stroke(Stroke::new(1.0, p.border)).corner_radius(cr(10.0)).inner_margin(egui::Margin::symmetric(10, 6)).show(ui, |ui| {
                 let w = 380.0_f32.min(ui.ctx().content_rect().width() - 60.0);
                 let (r, _) = ui.allocate_exact_size(vec2(w, 30.0), Sense::hover());
-                pdf_find(ui, r, v, &p, hist, false);
+                match v {
+                    View::Pdf(v) => {
+                        pdf_find(ui, r, v, &p, hist, false);
+                    }
+                    View::Docx(d) => word::champ(ui, r, d, &p, hist),
+                    _ => {}
+                }
             });
         });
         self.occl.push(a.response.rect);
@@ -285,8 +290,8 @@ impl App {
                 image_canvas(ui, c, &mut v.img, &p, None, false);
             }
             View::Pdf(v) => pdf_pages(ui, c, v, &p, true),
-            View::Docx(b) => {
-                docx_page(ui, c, b, &p);
+            View::Docx(d) => {
+                word::page(ui, c, d, &p, &self.wake);
                 self.nets.push(c);
             }
             View::DocxLoading(_) => attente(ui, tr!("Ouverture…")),
@@ -559,7 +564,7 @@ impl App {
     // ---------- Volet ----------
 
     #[allow(clippy::too_many_arguments)]
-    fn draw_volet(&mut self, ui: &mut Ui, r: Rect, kind: Kind, v: Volet, nb: &[PathBuf], pos: Option<usize>, acts: &mut Vec<Act>) {
+    fn draw_volet(&mut self, ui: &mut Ui, r: Rect, kind: Kind, v: Volet, nb: &Arc<Vec<PathBuf>>, pos: Option<usize>, acts: &mut Vec<Act>) {
         let p = self.pal;
         let mut x = r.left() + 14.0;
         let y = r.top() + 20.0;
@@ -609,7 +614,7 @@ impl App {
     }
 
     /// Fichiers du dossier : vignette ou icône, et le nom.
-    fn v_dossier(&mut self, ui: &mut Ui, nb: &[PathBuf], pos: Option<usize>, acts: &mut Vec<Act>) {
+    fn v_dossier(&mut self, ui: &mut Ui, nb: &Arc<Vec<PathBuf>>, pos: Option<usize>, acts: &mut Vec<Act>) {
         let p = self.pal;
         if nb.is_empty() {
             return;
@@ -704,9 +709,7 @@ impl App {
                             }
                             None => {
                                 ui.painter().rect_filled(r, cr(1.0), papier(v.teinte));
-                                if v.pending.insert((i, MINI_PAGE)) {
-                                    let _ = v.w.req.send((i, MINI_PAGE));
-                                }
+                                v.demander(i, MINI_PAGE);
                             }
                         }
                         let ici = v.ligne(v.page) == v.ligne(i);
@@ -824,6 +827,10 @@ impl App {
             View::Image(v) if v.dims().0 > 0 => {
                 let (w, h) = v.dims();
                 l.push((tr!("Dimensions"), format!("{w} × {h} · {} Mpx", kind::dec(format!("{:.1}", w as f64 * h as f64 / 1e6)))));
+                if let Some(i) = &v.prise {
+                    l.extend(i.date.as_deref().and_then(date_exif).map(|d| (tr!("Prise le"), d)));
+                    l.extend(i.camera.iter().map(|c| (tr!("Appareil"), c.clone())));
+                }
             }
             View::Media(m) => {
                 if let Some(pl) = &m.p {
@@ -839,7 +846,7 @@ impl App {
             }
             View::Pdf(v) => l.push((tr!("Pages"), format!("{} · {}", v.pages, v.sizes.first().map(|s| format_papier(s.0, s.1)).unwrap_or_default()))),
             View::Cbz(v) => l.push((tr!("Pages"), v.pages.len().to_string())),
-            View::Docx(b) => l.push((tr!("Mots"), docx::word_count(b).to_string())),
+            View::Docx(d) => l.push((tr!("Mots"), docx::word_count(&d.blocs).to_string())),
             View::Text(v) => {
                 l.push((tr!("Lignes"), v.text.lines().count().to_string()));
                 l.push((tr!("Encodage"), v.enc.label().into()));
