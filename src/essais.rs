@@ -135,6 +135,43 @@ fn d01_sauvegarde_d_un_vieux_fichier() {
     assert!(noms.iter().any(|n| n == "a moi.txt") && !noms.iter().any(|n| n.contains("perime")), "{noms:?}");
 }
 
+/// JPEG de 60 × 40 (ou plus grand), rouge en haut à gauche, avec cette orientation EXIF.
+fn photo_tournee(p: &Path, o: u16, (w, h): (u32, u32)) {
+    let i = image::RgbImage::from_fn(w, h, |x, y| if x < w / 2 && y < h / 2 { image::Rgb([230, 20, 20]) } else { image::Rgb([20, 20, 230]) });
+    let mut j = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut j, 95).encode_image(&i).unwrap();
+    let exif = [&b"Exif\0\0"[..], &crate::meta::tests::exif_complet(o)].concat();
+    j.splice(2..2, [&[0xFF, 0xE1][..], &(exif.len() as u16 + 2).to_be_bytes(), &exif].concat());
+    std::fs::write(p, j).unwrap();
+}
+
+#[test]
+fn d02_photo_prise_en_hauteur() {
+    let d = Dossier::new("d02");
+    let rouge = |p: &image::Rgba<u8>| p[0] > 150 && p[2] < 90;
+    // 6 : l'appareil tenu tourné d'un quart de tour ; le coin rouge passe en haut à droite
+    photo_tournee(&d.f("a.jpg"), 6, (60, 40));
+    let mut b = Banc::new(vec![d.f("a.jpg")]);
+    b.pleine();
+    let View::Image(v) = &b.a.tabs[0].view else { panic!() };
+    assert_eq!(v.dims(), (40, 60));
+    assert!(rouge(v.img.get_pixel(35, 5)) && !rouge(v.img.get_pixel(5, 5)));
+    // convertie ou retouchée : droite, et plus tournée une seconde fois
+    let o = convertir(&d.f("a.jpg"), Target::Jpg).unwrap().remove(0);
+    b.a.edit_image("Miroir vertical");
+    b.a.save_current(false);
+    assert!(b.jusqu_a(|a| a.jobs_finis()));
+    for f in [o, d.f("a (modifié).jpg")] {
+        assert_eq!(crate::wic::open_any(&f).unwrap().dimensions(), (40, 60), "{f:?}");
+        assert_eq!(crate::meta::analyse(&std::fs::read(&f).unwrap()).unwrap().orientation, 1);
+    }
+    // aperçu rapide d'une grande photo : même sens que l'image entière
+    photo_tournee(&d.f("grande.jpg"), 8, (3000, 2000));
+    let (ap, taille) = crate::wic::decode_scaled(&d.f("grande.jpg").to_string_lossy(), 2560).unwrap();
+    assert_eq!((taille, ap.width() < ap.height()), ((2000, 3000), true));
+    assert!(rouge(ap.get_pixel(100, ap.height() - 100)) && !rouge(ap.get_pixel(100, 100)));
+}
+
 #[test]
 fn d03_raccourcis_coupes_derriere_une_fenetre() {
     let d = Dossier::new("d03");
@@ -594,4 +631,20 @@ fn d26_messages() {
     std::fs::write(d.f("a.pdf"), "%PDF-1.4\n1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n2 0 obj << /Type /Pages /Count 1 /Kids [2 0 R] >> endobj\ntrailer << /Root 1 0 R >>\n%%EOF").unwrap();
     let e = convertir(&d.f("a.pdf"), Target::Png).unwrap_err();
     assert!(!e.trim().is_empty());
+}
+
+/// Copper ou Windows ferme Viewer sans rien demander : le texte tapé n'est pas perdu.
+#[test]
+fn fermeture_imposee_garde_le_texte() {
+    let d = Dossier::new("ferme");
+    std::fs::write(d.f("a.txt"), "avant").unwrap();
+    std::fs::write(d.f("b.txt"), "intact").unwrap();
+    let mut b = Banc::new(vec![d.f("a.txt"), d.f("b.txt")]);
+    b.image(vec![]);
+    let View::Text(v) = &mut b.a.tabs[0].view else { panic!() };
+    v.text = "avant, et après".into();
+    assert_eq!(b.a.fermeture_imposee(), [d.f("a (modifié).txt")]);
+    assert!(b.a.want_exit);
+    assert_eq!(std::fs::read_to_string(d.f("a (modifié).txt")).unwrap(), "avant, et après");
+    assert_eq!(std::fs::read_to_string(d.f("a.txt")).unwrap(), "avant");
 }

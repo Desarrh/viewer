@@ -557,13 +557,14 @@ impl ApplicationHandler<UserEvent> for Runner {
                 match self.app.as_mut() {
                     // `<exe>.reprise` : Copper rouvre Viewer avec les fichiers ouverts
                     Some(a) => {
-                        if !discret() && !self.launch_preview
+                        let copies = a.fermeture_imposee();
+                        // (pas à l'arrêt de Windows : rien ne rouvrira ces fichiers)
+                        if !discret() && !self.launch_preview && !socle::arret::en_cours()
                             && let Ok(exe) = std::env::current_exe() {
-                                let l: Vec<String> = a.chemins_ouverts().iter().map(|p| format!("\"{}\"", p.display())).collect();
+                                let l: Vec<String> = a.chemins_ouverts().iter().chain(&copies).map(|p| format!("\"{}\"", p.display())).collect();
                                 let f = socle::copper::a_cote(&exe, "reprise");
                                 let _ = if l.is_empty() { std::fs::remove_file(f) } else { std::fs::write(f, l.join(" ")) };
                             }
-                        a.want_exit = true;
                         if let Some(g) = &self.gfx {
                             g.window.request_redraw();
                         }

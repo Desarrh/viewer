@@ -16,8 +16,7 @@ pub fn open_any(path: &std::path::Path) -> Result<image::RgbaImage, String> {
 
 /// Idem, interrompu dès que `cancel` est annulé.
 pub fn open_any_with(path: &std::path::Path, cancel: &socle::Cancel) -> Result<image::RgbaImage, String> {
-    // les erreurs du décodeur sont en anglais et parlent de ses octets : un fichier abîmé
-    socle::images::decode(path, cancel).map_err(|e| if ["Format error", "The ", "I/O", "Failed", "failed", "unexpected"].iter().any(|d| e.starts_with(d)) { socle::tr!("fichier abîmé ou incomplet").into() } else { e })
+    socle::images::decode(path, cancel)
 }
 
 #[cfg(feature = "dev")]
@@ -64,8 +63,23 @@ fn encode_heic_inner(img: &image::RgbaImage, out: &std::path::Path) -> Result<()
 
 /// Aperçu rapide : Windows décode directement à taille réduite (pour un JPEG, la réduction
 /// se fait dans le décodeur : 4 à 8 fois plus rapide qu'un décodage complet).
-/// Renvoie l'image réduite et la taille d'origine.
+/// Renvoie l'image réduite et la taille d'origine, redressées selon l'EXIF comme `open_any`.
 pub fn decode_scaled(path: &str, max_side: u32) -> Result<(image::RgbaImage, (u32, u32)), String> {
+    let (img, (w, h)) = reduite(path, max_side)?;
+    let o = orientation(std::path::Path::new(path));
+    Ok((socle::images::redresser(img, o), if o >= 5 { (h, w) } else { (w, h) }))
+}
+
+/// Orientation EXIF du fichier (1 = droite). Un JPEG l'annonce au début, les autres n'importe où.
+fn orientation(p: &std::path::Path) -> u8 {
+    use std::io::Read;
+    let max = if matches!(crate::kind::ext(p).as_str(), "tif" | "tiff") { u64::MAX } else { 1 << 20 };
+    let mut b = Vec::new();
+    let lu = std::fs::File::open(p).and_then(|f| f.take(max).read_to_end(&mut b));
+    if lu.is_ok() { socle::images::orientation(&b, p) } else { 1 }
+}
+
+fn reduite(path: &str, max_side: u32) -> Result<(image::RgbaImage, (u32, u32)), String> {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         let e = |x: windows::core::Error| x.message().to_string();

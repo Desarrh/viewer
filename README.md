@@ -8,7 +8,7 @@ Part of [Copper](https://github.com/Desarrh/copper), a set of small Windows apps
 
 **A lightweight universal file viewer, editor and converter for Windows, written in Rust.**
 Open almost any file — documents, images, audio, video, code — and convert it to another format in one click.
-Small single `.exe` (~16 MB), instant start-up, no runtime to install, no ffmpeg bundled: decoding and encoding are delegated to what Windows already ships (Media Foundation, Windows.Data.Pdf, WIC).
+Small single `.exe` (~20 MB), instant start-up, no runtime to install, no ffmpeg bundled: decoding and encoding are delegated to what Windows already ships (Media Foundation, Windows.Data.Pdf, WIC).
 
 > **English and French interface.** The app follows your Windows regional format (French if it is set to a French locale such as fr-FR, even when Windows itself is displayed in English). To switch, use `Ctrl+K` › *Language* or *Settings*; no restart needed.
 >
@@ -37,7 +37,7 @@ Requirements: Windows 10 or 11, x64.
 
 | Type | View | Edit | Convert to |
 |---|---|---|---|
-| **Images** png, jpg/jpeg, webp, gif (animated), bmp, ico, tif/tiff, tga, qoi, hdr, dds, **psd, svg, exr** — plus **HEIC/HEIF, AVIF, JPEG XR, JPEG XL, camera RAW** (dng, cr2, cr3, nef, arw…) through Windows' own decoders | zoom (Ctrl + wheel, + / −, 0, 1), **side-by-side comparison** of two images with linked zoom and pan (M), transparency checkerboard, animated GIF playback | rotate, mirror, crop (rule of thirds), resize, undo | **PDF** (A4 page per image, 1 cm margins, auto orientation; several images can be merged into one PDF; optional *scanned document* look that removes shadows and whitens the paper — handy for official papers photographed with a phone), PNG, JPG (quality), WEBP (lossy or lossless), BMP, TIFF, ICO, GIF |
+| **Images** png, jpg/jpeg, webp, gif (animated), bmp, ico, tif/tiff, tga, qoi, hdr, dds, **psd, svg, exr** — plus **HEIC/HEIF, AVIF, JPEG XR, JPEG XL, camera RAW** (dng, cr2, cr3, nef, arw…) through Windows' own decoders | zoom (Ctrl + wheel, + / −, 0, 1), **side-by-side comparison** of two images with linked zoom and pan (M), transparency checkerboard, animated GIF playback | rotate, mirror, crop (rule of thirds), resize, undo; animated GIFs stay animated | **PDF** (A4 page per image, 1 cm margins, auto orientation; several images can be merged into one PDF; optional *scanned document* look that removes shadows and whitens the paper — handy for official papers photographed with a phone), PNG, JPG (quality), WEBP (lossy or lossless), BMP, TIFF, ICO, GIF. Date, camera and color profile are kept, the GPS position is not |
 | **PDF** | continuous pages, zoom, remembers the page, **clickable table of contents**, **two pages side by side**, light / sepia / dark reading, **text search (Ctrl+F)** with jump to page and excerpt, copy a page's text | — | PNG / JPG / WEBP (one image per page, ~200 dpi), **TXT**, HTML |
 | **Word** .docx | headings, bold/italic, lists, tables, **embedded images** | — | PDF (**built-in PDF writer, no Microsoft Word needed**, images included; if Word happens to be installed it is used for a pixel-perfect layout), TXT, Markdown, HTML (images embedded) |
 | **Markdown** .md | formatted page: headings, bold / italic / strikethrough, lists and task lists, quotes, inline code and code blocks (highlighted), tables, links (opened in your browser only when you click), local images (remote images are never loaded on their own); stays smooth on multi-MB files | **Read / Edit** switch (Ctrl+E), live preview beside the editor when the window is wide, Ctrl+S, warning on close with unsaved changes, atomic write, original encoding / BOM / line endings kept, warning if the file changed on disk meanwhile | PDF, HTML, TXT |
@@ -79,7 +79,7 @@ Results are saved next to the original (never overwritten) and can be **dragged*
 | Esc · Space (quick preview) | hide the preview opened with `--apercu` (separate instance that stays ready in the background, ← → open the neighbour file) |
 | C | capture the current video frame |
 | V · G / H | subtitles on/off · subtitle offset −/+ 0.1 s |
-| Ctrl+F · Ctrl+H · Ctrl+G · Ctrl+E | find (with autocomplete: Tab completes) · replace · go to line · Read / Edit switch for Markdown (Ctrl+F also searches PDFs) |
+| Ctrl+F · Ctrl+H · Ctrl+G · Ctrl+E | find (with autocomplete: Tab completes) · replace · go to line · Read / Edit switch for Markdown (Ctrl+F also searches PDFs and formatted Markdown) |
 | Speed (Workshop) | click: faster · right click: slower · double click: 1× — elsewhere: 0.5 to 2× in the side panel |
 | Tab · F / F11 | clean view · full screen |
 | Ctrl+O · Ctrl+W · Ctrl+Tab / Ctrl+Shift+Tab | open · close tab · next / previous tab |
@@ -96,7 +96,7 @@ Measured on the author's machine (Windows 11, NVIDIA GPU, 5120×1440 monitor), r
 
 | | |
 |---|---|
-| Executable | ~16.5 MB, single file, no dependencies |
+| Executable | ~20 MB, single file, no dependencies |
 | Start-up | 70 – 150 ms to first frame (measured with `LECTEUR_TRACE`) |
 
 | File open | Private RAM |

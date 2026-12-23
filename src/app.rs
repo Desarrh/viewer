@@ -177,6 +177,9 @@ pub fn apparence_lecteur() -> socle::theme::Apparence {
     socle::theme::Apparence { fond: Some(a), vues, accent: socle::theme::ModeAccent::Perso(ACCENT_A), ..Default::default() }
 }
 
+/// Réglages illisibles ou en partie refusés : à dire à l'ouverture de la fenêtre.
+static AVIS_REGLAGES: Mutex<Option<String>> = Mutex::new(None);
+
 impl Settings {
     /// Réglages de l'utilisateur ; en mode discret (tests), ceux par défaut : une capture ne
     /// montre jamais ses fichiers récents.
@@ -185,7 +188,9 @@ impl Settings {
         if crate::discret() {
             return std::env::var_os("LECTEUR_REGLAGES").and_then(|f| std::fs::read_to_string(f).ok()).and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
         }
-        socle::settings::load(crate::app_name())
+        let (s, lecture) = socle::settings::lire(crate::app_name());
+        *AVIS_REGLAGES.lock().unwrap_or_else(|e| e.into_inner()) = lecture.message();
+        s
     }
     /// Niveau sonore choisi : repris au prochain son, à la prochaine vidéo.
     fn retenir_volume(&mut self, p: &Player) {
@@ -1037,6 +1042,9 @@ impl App {
     // ---------- Ouverture ----------
 
     pub fn open_paths(&mut self, ctx: &egui::Context, paths: Vec<PathBuf>) {
+        if let Some(m) = AVIS_REGLAGES.lock().ok().and_then(|mut a| a.take()) {
+            self.toasts.error(m);
+        }
         for p in paths {
             let p = std::path::absolute(&p).map(|a| PathBuf::from(a.to_string_lossy().replace('/', "\\"))).unwrap_or(p);
             if p.is_dir() {
@@ -1157,9 +1165,29 @@ impl App {
             l.arreter();
         }
         let t0 = Instant::now();
-        while t0.elapsed() < std::time::Duration::from_secs(5) && (self.jobs.iter().any(|j| j.done.lock().is_ok_and(|d| d.is_none())) || self.lot.as_ref().is_some_and(|l| l.tourne())) {
+        while t0.elapsed() < std::time::Duration::from_secs(3) && (self.jobs.iter().any(|j| j.done.lock().is_ok_and(|d| d.is_none())) || self.lot.as_ref().is_some_and(|l| l.tourne())) {
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
+    }
+
+    /// Fermeture sans question (Copper met à jour, Windows s'arrête) : les conversions s'arrêtent
+    /// proprement et chaque texte non enregistré part dans une copie à côté du fichier. Renvoie les
+    /// copies écrites. Moins de 4 s, sinon Windows n'attend plus.
+    pub fn fermeture_imposee(&mut self) -> Vec<PathBuf> {
+        let ecrire = |t: &Tab| {
+            let View::Text(v) = &t.view else { return None };
+            if v.truncated || v.text == v.saved {
+                return None;
+            }
+            let stem = t.path.file_stem().unwrap_or_default().to_string_lossy();
+            let f = kind::free_path(t.path.parent()?, &format!("{stem} ({})", tr!("modifié")), &kind::ext(&t.path));
+            crate::textdoc::encode(&v.text, v.enc, v.eol).and_then(|o| socle::paths::write_atomic(&f, &o)).ok()?;
+            Some(f)
+        };
+        let copies = self.tabs.iter().filter_map(ecrire).collect();
+        self.arreter_travaux();
+        self.want_exit = true;
+        copies
     }
 
     pub fn has_tabs(&self) -> bool {
